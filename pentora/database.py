@@ -12,6 +12,7 @@ from .graphs.exploration.schema import (
     EXPLORATION_SCHEMA,
 )
 from .graphs.integrity import GRAPH_INTEGRITY_SCHEMA
+from .tasks.schema import TASK_MANAGEMENT_SCHEMA
 
 # Serialize initialization across server processes connected to the same database.
 SCHEMA_LOCK = 802737341900931
@@ -50,6 +51,7 @@ MIGRATIONS = {
     8: EXPLORATION_AUDIT_COLUMNS,
     9: EXPLORATION_COMPATIBILITY_COLUMNS,
     10: GRAPH_INTEGRITY_SCHEMA,
+    11: TASK_MANAGEMENT_SCHEMA,
 }
 
 

@@ -79,8 +79,15 @@ class TaskService:
                 raise InvalidTransition(f"cannot {action} a {current} task")
             now = utc_now()
             conn.execute(
-                "UPDATE tasks SET status = %s, updated_at = %s WHERE id = %s",
-                (status, now, task_id),
+                """
+                UPDATE tasks SET status = %(status)s, updated_at = %(now)s,
+                    first_run_at = CASE WHEN %(action)s = 'start' THEN COALESCE(first_run_at, %(now)s)
+                        ELSE first_run_at END,
+                    paused_at = CASE WHEN %(status)s = 'paused' THEN %(now)s END,
+                    completed_at = CASE WHEN %(status)s = 'stopped' THEN %(now)s ELSE completed_at END
+                WHERE id = %(task_id)s
+                """,
+                {"status": status, "action": action, "now": now, "task_id": task_id},
             )
             self.record_activity(conn, task_id, action, current, status, now)
             task = self.read_task(conn, task_id)
