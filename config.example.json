@@ -1,0 +1,5 @@
+{
+  "database": {"dsn": "postgresql://pentoraWang:replace-with-a-local-development-password@127.0.0.1:5432/pentora"},
+  "server": {"port": 8787},
+  "log_level": "INFO"
+}

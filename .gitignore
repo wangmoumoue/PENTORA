@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+/.venv/
+/config.json
+/.env
+/执行顺序.md
+/项目定位.md
