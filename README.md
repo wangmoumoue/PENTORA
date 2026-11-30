@@ -1,6 +1,6 @@
 # PENTORA
 
-PENTORA 是基于 Python 的自主化渗透测试 Agent 系统，也是 ARTEX 的 Python 实现。项目以 ARTEX 源码为行为和数据模型基准，当前实现覆盖本地文档《执行顺序》和《项目定位》第一至第四阶段：任务与环境配置、Asset Graph、Exploration Graph，以及受范围约束的信息收集与统一工具基础，并已实现 Planner/Worker/Engine、执行安全策略以及 DeepSeek LLM 驱动的 Goals/Planner/Worker/Main Agent。任务授权范围既保留文本说明，也以结构化范围规则保存；`running` 表示任务已标记为启动。
+PENTORA 是基于 Python 的自主化渗透测试 Agent 系统，也是 ARTEX 的 Python 实现。项目以 ARTEX 源码为行为和数据模型基准，当前实现覆盖本地文档《执行顺序》和《项目定位》第一至第八阶段：任务与环境配置、Asset Graph、Exploration Graph、信息收集与统一工具、执行安全控制、Agent Engine、Goals/Planner/Worker/Main Agent，以及安全检测、候选发现和受控验证。任务授权范围既保留文本说明，也以结构化范围规则保存；`running` 表示任务已标记为启动。
 
 ## ARTEX 参考源码
 
@@ -207,7 +207,7 @@ Compose 使用 PostgreSQL 16，数据库端口绑定到 `127.0.0.1:5432`，数�
 
 ## 第一至四阶段补充
 
-迁移 15–18 分别补充任务环境、CIDR/URL 资产与 URL 范围、Intent 与执行/证据关联、工具输出 Schema；迁移 19–27 进一步按 ARTEX 对齐任务/探索关系、节点类型与租约、任务模板、索引、Agent 审计字段和 Engine 事件/运行表。迁移保留既有 PENTORA 扩展。
+迁移 15–18 分别补充任务环境、CIDR/URL 资产与 URL 范围、Intent 与执行/证据关联、工具输出 Schema；迁移 19–28 进一步按 ARTEX 对齐任务/探索关系、节点类型与租约、任务模板、索引、Agent 审计字段、Engine 事件/运行表，以及 Finding/证据绑定/复测表。迁移保留既有 PENTORA 扩展。
 
 ### 一、任务环境、上下文与结构化日志
 
@@ -227,7 +227,7 @@ PENTORA_TEST_PG_DSN='postgresql://user:password@127.0.0.1:5432/postgres' \
   .venv/bin/python -m pytest -q
 ```
 
-测试会话会用该 DSN 创建 `pentora_test_<随机值>` 数据库，启动 FastAPI 生命周期并执行全部迁移，结束后终止连接并删除测试库。`PENTORA_TEST_PG_DSN` 未设置时回退到 `config.json` 或 `PENTORA_PG_DSN`。测试覆盖任务环境与生命周期、任务选项/分类/补丁/删除、CIDR/URL 资产、根域名与 /24、/48 网段、公司范围归属、发现节点来源、Intent 血缘与 claim 租约、证据引用、目标导入与越界拒绝、DNS/HTTP/靶场清单写回、Planner/Worker/Engine 规划执行、Intent 依赖、工具限流与 target_gate、Engine 事件/运行记录，以及 Goals/Planner/Worker/Main Agent 的 LLM 路径和 fallback。
+测试会话会用该 DSN 创建 `pentora_test_<随机值>` 数据库，启动 FastAPI 生命周期并执行全部迁移，结束后终止连接并删除测试库。`PENTORA_TEST_PG_DSN` 未设置时回退到 `config.json` 或 `PENTORA_PG_DSN`。测试覆盖任务环境与生命周期、任务选项/分类/补丁/删除、CIDR/URL 资产、根域名与 /24、/48 网段、公司范围归属、发现节点来源、Intent 血缘与 claim 租约、证据引用、目标导入与越界拒绝、DNS/HTTP/靶场清单写回、Planner/Worker/Engine 规划执行、Intent 依赖、工具限流与 target_gate、Engine 事件/运行记录、Goals/Planner/Worker/Main Agent 的 LLM 路径和 fallback，以及安全响应头、目录列表检查、候选 Finding、证据绑定、受控验证和复测。
 
 ### 三、Asset Graph 扩展
 
@@ -251,7 +251,7 @@ PENTORA_TEST_PG_DSN='postgresql://user:password@127.0.0.1:5432/postgres' \
 - 新增采集适配器：`dns_lookup` 使用本地解析器；`http_probe` 只执行 GET/HEAD，不跟随重定向，返回状态码、标题、服务端和长度摘要；`lab_inventory` 将本地靶场资产清单归一化为资产写入。三者都声明可校验的目标集合。
 - 工具执行在调用适配器前加载任务范围和公司范围，逐个目标判断。任一目标越界时整次调用被拒绝并返回 403，同时写入 `tool_usage.status = 'rejected'` 的审计记录，适配器不会被执行。
 - 采集成功后，`pentora/tools/pipeline.py` 在同一事务中把结果写入双图：资产去重/补全并关联任务（来源节点为本次事实）、建立 `resolves_to`/`hosted_on`/`in_network` 等关系、创建 `fact` 节点并锚定资产、写入 `activity` 活动，原始结果通过 `tool_usage.result` 和事实载荷中的 `tool_usage_id` 关联。传入 `intent_id` 时自动建立 `intent --yields--> fact`，`complete_intent` 为真时把 Intent 置为 `done`。
-## 与 ARTEX 源码对齐（迁移 19–27）
+## 与 ARTEX 源码对齐（迁移 19–28）
 
 本次以 ARTEX `db/schema.sql`、`db/tasks.go`、`db/assets.go`、`db/exploration.go` 为基准，补齐了第一至四阶段的核心字段和逻辑。
 
@@ -385,3 +385,57 @@ agents/
 | `GET /runs` | 分页查询 Engine 运行记录 |
 
 迁移 27 建立 `agent_runs`、`agent_events`，扩展 `tool_usage` 状态并增加执行中索引；迁移 26 允许记录 `agent_key`。Agent 的工具调用始终经过统一执行入口，不能绕过范围校验、策略检查和审计。
+
+## 阶段 8：安全检测与受控验证
+
+### 安全检查工具
+
+新增 `tools/security.py`，全部为低影响、只读检查：
+
+| 工具 | 用途 |
+| --- | --- |
+| `web_security_headers` | 检查 CSP、HSTS、X-Frame-Options、X-Content-Type-Options、Referrer-Policy、Permissions-Policy 等响应头 |
+| `service_baseline` | 检查本地授权目标的 TCP 服务可达性和有限 banner |
+| `lab_vulnerability_case` | 在本地隔离靶场执行受控检查用例：`security_headers`、`directory_listing`、`debug_page` |
+
+所有工具都经过统一 `ToolExecutor`：范围校验、allowlist、限流、并发限制、超时和审计同样适用。`lab_vulnerability_case` 额外要求任务环境为 `lab*` 或 `network=isolated/lab`，否则返回 403 并记录 `blocked` 审计。
+
+### Candidate Finding
+
+- 安全工具发现候选问题时，流水线创建：
+  - `fact` 节点（检查事实和原始观察）；
+  - `finding` 节点，初始状态 `candidate`；
+  - `findings` 行，初始 `status='unconfirmed'`、`verification_status='unverified'`；
+  - `intent --yields--> finding`、`fact --proves--> finding`；
+  - 资产锚点、`finding_candidate` Activity，以及 `tool_usage` 原始结果。
+- Finding 字段包括 `vulnclass`、`name`、`severity`、`summary`、`evidence`、`trigger`、`confidence`、`asset_ids`、`worker` 和验证状态。
+- 工具返回的单一提示不会直接标记为已确认漏洞；只有人工或后续验证接口才能把状态改为 `confirmed`。
+
+### Finding API
+
+路径以 `/api/tasks/{task_id}/findings` 开头：
+
+| 方法和路径 | 用途 |
+| --- | --- |
+| `GET /` | 分页查询，可按 `status`、`verification_status` 过滤 |
+| `POST /` | 人工登记候选 Finding |
+| `GET`、`PUT /{finding_id}` | 查看或修改 Finding |
+| `POST /{finding_id}/verify` | 受控验证：`confirmed`、`false_positive` 或 `inconclusive` |
+| `GET`、`POST /{finding_id}/evidence` | 查看或绑定任务证据快照 |
+| `GET`、`POST /{finding_id}/retests` | 查看或登记复测记录 |
+
+确认时 Finding 节点变为 `confirmed`；误报时变为 `dismissed`；不确定时保留 `unconfirmed`。证据绑定使用 `finding_traffic_bindings`，复测使用 `finding_retests`。
+
+迁移 28 建立 `findings`、`finding_traffic_bindings`、`finding_retests`，允许 `finding` 节点的 `candidate`/`unconfirmed` 状态，并为工具目录增加 `security` 分类。
+
+### 已验证的端到端检查
+
+在本地 HTTP 靶场上实际执行：
+
+```text
+web_security_headers -> missing 6 headers -> finding 1 (unconfirmed, 60%)
+lab_vulnerability_case(directory_listing) -> detected -> finding 2 (unconfirmed, 75%)
+verify(finding 1, confirmed) -> status=confirmed, verification_status=verified
+```
+
+测试覆盖安全响应头、目录列表检测、非 lab 环境阻断、Finding 查询/验证、证据绑定和复测登记。

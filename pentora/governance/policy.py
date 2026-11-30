@@ -30,6 +30,10 @@ class ToolNotAllowed(ToolPolicyError):
     status_code = 403
 
 
+class ToolLabRequired(ToolPolicyError):
+    status_code = 403
+
+
 def _env_int(name, default, minimum=1):
     raw = os.environ.get(name)
     if raw is None:
@@ -101,6 +105,21 @@ class ToolPolicy:
         if running >= self.max_concurrency:
             raise ToolConcurrencyLimited("task tool concurrency limit exceeded")
         return len(stale)
+
+    def check_lab_environment(self, conn, task_id, tool_key):
+        if tool_key != "lab_vulnerability_case":
+            return
+        row = conn.execute(
+            "SELECT environment, config FROM task_environments WHERE task_id = %s",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            raise ToolLabRequired("controlled validation requires a task environment")
+        config = row["config"] or {}
+        environment = (row["environment"] or "").casefold()
+        network = str(config.get("network", "")).casefold()
+        if not (environment.startswith("lab") or network in ("isolated", "lab")):
+            raise ToolLabRequired("controlled validation is restricted to the lab environment")
 
     def check_target_gate(self, conn, task_id, intent_id):
         task = conn.execute(

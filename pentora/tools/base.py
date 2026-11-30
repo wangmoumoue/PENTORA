@@ -24,5 +24,5 @@ class ToolAdapter:
     input_model: type[BaseModel]
     output_model: type[BaseModel]
     run: Callable[[BaseModel], dict]
-    category: Literal["offline", "collection"] = "offline"
+    category: Literal["offline", "collection", "security"] = "offline"
     targets: Callable[[BaseModel], list[Target]] | None = None

@@ -19,6 +19,7 @@ from .config import Settings
 from .database import Database
 from .tasks.service import InvalidTransition, TaskNotFound, TaskService
 from .evidence.routes import router as evidence_router
+from .findings.routes import router as findings_router
 from .tasks.categories import router as task_category_router
 from .tasks.routes import router as task_router
 from .tools.catalog import seed_catalog
@@ -71,6 +72,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(exploration_router)
     app.include_router(offline_tools_router)
     app.include_router(evidence_router)
+    app.include_router(findings_router)
     app.include_router(target_approval_router)
     app.include_router(target_scope_router)
     app.include_router(agent_router)

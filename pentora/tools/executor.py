@@ -203,6 +203,7 @@ class ToolExecutor:
                 raise ToolDisabled(tool_key)
             try:
                 self.policy.check_tool(tool_key)
+                self.policy.check_lab_environment(conn, task_id, tool_key)
                 if (require_running or self.policy.require_running) and context["task_status"] != "running":
                     raise ToolTaskNotRunning(
                         f"task is {context['task_status']}; tool execution requires running",
@@ -331,7 +332,7 @@ class ToolExecutor:
                 if finished is None:
                     lease_expired = True
                 else:
-                    if adapter.category == "collection":
+                    if adapter.category in ("collection", "security"):
                         ingest = ingest_collection(
                             conn,
                             task_id=task_id,

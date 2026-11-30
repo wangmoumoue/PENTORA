@@ -11,7 +11,7 @@ STATES_BY_KIND = {
     "goal": {"open", "met", "abandoned"},
     "intent": {"open", "running", "paused", "done", "blocked", "exhausted", "stopped", "deleted"},
     "fact": {"confirmed", "dismissed", "origin"},
-    "finding": {"confirmed", "dismissed"},
+    "finding": {"candidate", "unconfirmed", "confirmed", "dismissed"},
     "hint": {"active", "consumed"},
     "digest": {"active", "superseded"},
 }
@@ -20,7 +20,7 @@ IntentState = Literal["open", "running", "paused", "done", "blocked", "exhausted
 NodeState = Literal[
     "open", "met", "abandoned", "running", "paused", "done", "blocked", "exhausted",
     "stopped", "deleted", "confirmed", "dismissed", "origin", "active", "consumed",
-    "superseded",
+    "superseded", "candidate", "unconfirmed",
 ]
 
 
