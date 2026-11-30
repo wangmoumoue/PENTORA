@@ -2,43 +2,25 @@
 
 import logging
 from contextlib import asynccontextmanager
-from typing import Annotated, Literal
 
 import psycopg
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
 
-from .api import Cursor, PageSize, ResourceID, require_json
+from .governance.routes import router as target_approval_router
 from .graphs.exploration.routes import router as exploration_router
 from .graphs.asset.routes import router as asset_graph_router
 from .config import Settings
 from .database import Database
 from .tasks.service import InvalidTransition, TaskNotFound, TaskService
+from .evidence.routes import router as evidence_router
+from .tasks.routes import router as task_router
+from .tools.catalog import seed_catalog
+from .tools.routes import router as offline_tools_router
 
 logger = logging.getLogger(__name__)
-class TaskCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: str
-    goal: str
-    scope: str
-    description: str = ""
-
-
-class TaskControl(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    action: Literal["start", "pause", "resume", "stop"]
-
-
-def task_service(request: Request) -> TaskService:
-    return request.app.state.tasks
-
-
-Tasks = Annotated[TaskService, Depends(task_service)]
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -46,7 +28,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         config = settings or Settings.load()
         database = Database(config.database_dsn)
-        await run_in_threadpool(database.initialize)
+
+        def initialize_database():
+            database.initialize()
+            with database.connect() as conn:
+                seed_catalog(conn)
+
+        await run_in_threadpool(initialize_database)
         app.state.database = database
         app.state.tasks = TaskService(database)
         logger.info("PostgreSQL schema ready")
@@ -72,31 +60,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def health():
         return {"status": "ok"}
 
-    @app.post("/api/tasks", status_code=201, dependencies=[Depends(require_json)])
-    def create_task(body: TaskCreate, tasks: Tasks):
-        try:
-            return tasks.create(body.model_dump())
-        except UnicodeEncodeError as exc:
-            raise HTTPException(422, "task fields must contain valid Unicode") from exc
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-
-    @app.get("/api/tasks")
-    def list_tasks(tasks: Tasks, after_id: Cursor = 0, limit: PageSize = 50):
-        return tasks.list(after_id, limit)
-
-    @app.get("/api/tasks/{task_id}")
-    def get_task(task_id: ResourceID, tasks: Tasks):
-        return tasks.get(task_id)
-
-    @app.post("/api/tasks/{task_id}/control", dependencies=[Depends(require_json)])
-    def control_task(task_id: ResourceID, body: TaskControl, tasks: Tasks):
-        return tasks.control(task_id, body.action)
-
-    @app.get("/api/tasks/{task_id}/activity")
-    def task_activity(task_id: ResourceID, tasks: Tasks, after_id: Cursor = 0, limit: PageSize = 50):
-        return tasks.activity(task_id, after_id, limit)
-
+    app.include_router(task_router)
     app.include_router(asset_graph_router)
     app.include_router(exploration_router)
+    app.include_router(offline_tools_router)
+    app.include_router(evidence_router)
+    app.include_router(target_approval_router)
     return app

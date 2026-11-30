@@ -166,3 +166,28 @@ Compose 使用 PostgreSQL 16，数据库端口绑定到 `127.0.0.1:5432`，数�
 迁移 11 参照 ARTEX 增加人工任务的生命周期和目录字段，并建立 `task_archives`、`task_templates`、`task_relations`。已有任务的首次启动、当前暂停和停止时间从任务活动记录回填。任务关系用于人工引用，支持双向任务外键并限制自引用。归档表记录归档元数据，模板表保存人工任务的说明和目标；模板的 `intercept_rules` 是固定为空数组的兼容列。探索图仍通过 `explorations.task_id` 建立一对一关联。
 
 详细定义见 `pentora/tasks/schema.py`。
+
+## 第四阶段离线工具与证据
+
+迁移 12 建立 `tools`、`tool_usage`、`traffic_evidence_snapshots`，沿用 ARTEX 的列名和 PostgreSQL 类型。PENTORA 增加 `task_evidence_snapshots` 保存证据归属。数据库约束将工具目录限制为内置工具，运行入口从代码中的离线工具注册表加载适配器。
+
+| 方法和路径 | 用途 |
+| --- | --- |
+| `GET /api/tools` | 查看内置工具、启用状态和参数 JSON Schema。 |
+| `PUT /api/tools/{tool_key}/status` | 设置内置工具的启用状态。请求体包含布尔字段 `enabled`。 |
+| `POST /api/tasks/{task_id}/tools/{tool_key}/run` | 运行本地离线工具。对 `sha256_text` 传入 `{"arguments":{"text":"hello"}}` 可获得摘要、字节数和调用记录 ID。 |
+| `GET /api/tasks/{task_id}/tool-usage` | 分页查看成功调用。 |
+| `POST /api/tasks/{task_id}/evidence` | 登记已有流量的证据元数据。URL 作为记录保存，请求头与响应头应填写脱敏文本。 |
+| `GET /api/tasks/{task_id}/evidence` | 查看任务证据列表。 |
+| `GET /api/tasks/{task_id}/evidence/{snapshot_id}` | 查看本任务的一条证据详情。 |
+| `GET`、`POST /api/tasks/{task_id}/evidence/{snapshot_id}/reviews` | 查询或追加人工审核。新增时填写 `decision`（`accepted` 或 `needs_changes`）和 `reason`。 |
+
+离线工具目录、适配器和接口位于 `pentora/tools/`，证据导入和审核位于 `pentora/evidence/`。迁移 13 创建 `evidence_reviews`，按任务和证据关联保存人工审核历史。参考 [ARTEX schema.sql](https://github.com/BaaRai/ARTEX/blob/3cb06383fd99ffe7686abe1d375de11da7cfad54/db/schema.sql)。
+
+### 本地进程与任务资产审批
+
+- `sha256_text_process` 使用 Linux 上的 `/usr/bin/sha256sum` 计算提交文本的摘要。参数格式与 `sha256_text` 相同。命令从标准输入读取文本，三秒超时，进程失败时接口返回 503。
+- `GET /api/tasks/{task_id}/assets/{asset_id}/approvals` 查询该任务和资产的人工审批历史。
+- `POST /api/tasks/{task_id}/assets/{asset_id}/approvals` 追加人工决策。请求填写 `decision`（`approved` 或 `rejected`）和 `reason`，资产须已关联到任务。解除关联后仍可查询已有审批。
+- 迁移 14 建立 `task_target_approvals`。这张 PENTORA 扩展表以任务和资产外键记录审批对象。
+- `GET /api/tasks/{task_id}/assets/{asset_id}/scope-review` 将已关联资产的域名与 IP 和人工登记的任务范围对照，并返回各标识匹配的范围条目 ID。只有每个已登记标识都匹配时才返回 `matches_declared_scope: true`。该结果供人工审核使用。

@@ -3,6 +3,7 @@
 import psycopg
 from psycopg.rows import dict_row
 
+from .governance.schema import TARGET_APPROVAL_SCHEMA
 from .graphs.asset.asset_alignment import ASSET_ALIGNMENT_SCHEMA
 from .graphs.asset.catalog_schema import CATALOG_SCHEMA
 from .graphs.asset.schema import ARTEX_ASSET_COLUMNS_SCHEMA, ASSET_DETAILS_SCHEMA, ASSET_GRAPH_SCHEMA
@@ -13,6 +14,8 @@ from .graphs.exploration.schema import (
 )
 from .graphs.integrity import GRAPH_INTEGRITY_SCHEMA
 from .tasks.schema import TASK_MANAGEMENT_SCHEMA
+from .evidence.schema import EVIDENCE_SCHEMA, EVIDENCE_REVIEW_SCHEMA
+from .tools.schema import TOOL_FOUNDATION_SCHEMA
 
 # Serialize initialization across server processes connected to the same database.
 SCHEMA_LOCK = 802737341900931
@@ -52,6 +55,9 @@ MIGRATIONS = {
     9: EXPLORATION_COMPATIBILITY_COLUMNS,
     10: GRAPH_INTEGRITY_SCHEMA,
     11: TASK_MANAGEMENT_SCHEMA,
+    12: TOOL_FOUNDATION_SCHEMA + EVIDENCE_SCHEMA,
+    13: EVIDENCE_REVIEW_SCHEMA,
+    14: TARGET_APPROVAL_SCHEMA,
 }
 
 
