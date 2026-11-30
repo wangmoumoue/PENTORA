@@ -3,6 +3,7 @@
 import logging
 
 from .context import load_task_context
+from .llm_context import llm_call
 from .planner.prompts import render_context
 from .store import AgentStore
 
@@ -29,7 +30,8 @@ class MainAgent:
         prompt = f"{render_context(context)}\n\n操作者消息：{text}"
         if self.provider is not None:
             try:
-                reply = self.provider.complete(MAIN_SYSTEM_PROMPT, prompt).content.strip()
+                with llm_call(task_id, "main_agent"):
+                    reply = self.provider.complete(MAIN_SYSTEM_PROMPT, prompt).content.strip()
             except Exception:
                 logger.exception("main agent LLM failed", extra={"task_id": task_id})
                 reply = self._fallback(context)

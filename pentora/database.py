@@ -4,6 +4,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from .agents.schema import AGENT_ENGINE_SCHEMA
+from .collaboration.schema import COLLABORATION_SCHEMA
 from .findings.schema import FINDINGS_SCHEMA
 from .governance.schema import TARGET_APPROVAL_SCHEMA
 from .graphs.asset.asset_alignment import ASSET_ALIGNMENT_SCHEMA
@@ -85,6 +86,7 @@ MIGRATIONS = {
     26: TOOL_AGENT_ALIGNMENT_SCHEMA,
     27: AGENT_ENGINE_SCHEMA,
     28: FINDINGS_SCHEMA,
+    29: COLLABORATION_SCHEMA,
 }
 
 

@@ -188,9 +188,18 @@ class FindingService:
         verification = "verified" if decision == "confirmed" else (
             "false_positive" if decision == "false_positive" else "inconclusive"
         )
-        return self.update(task_id, finding_id, FindingUpdate(
+        finding = self.update(task_id, finding_id, FindingUpdate(
             status=status, verification_status=verification, verification_note=reason,
         ))
+        try:
+            from ..collaboration.notifications import NotificationService
+            NotificationService(self.database).create(
+                task_id, "finding", f"Finding {finding_id} 状态更新",
+                f"status={status} verification={verification}",
+            )
+        except Exception:
+            pass
+        return finding
 
     def bind_evidence(self, task_id, finding_id, body: FindingEvidenceWrite):
         with self.database.connect() as conn:

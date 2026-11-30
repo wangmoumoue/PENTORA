@@ -4,6 +4,7 @@ import logging
 
 from ...tools.registry import TOOLS
 from ..contracts import ToolCall
+from ..llm_context import llm_call
 from ..llm_utils import extract_json
 from .prompts import WORKER_SYSTEM_PROMPT, build_worker_prompt
 from .rules import RuleBasedWorkerStrategy
@@ -20,9 +21,10 @@ class LLMWorkerStrategy:
         if self.provider is None:
             return self.fallback.choose(context, intent)
         try:
-            response = self.provider.complete(
-                WORKER_SYSTEM_PROMPT, build_worker_prompt(context, intent),
-            )
+            with llm_call(context.task_id, "worker"):
+                response = self.provider.complete(
+                    WORKER_SYSTEM_PROMPT, build_worker_prompt(context, intent),
+                )
             data = extract_json(response.content)
             if data.get("blocked_reason"):
                 return None

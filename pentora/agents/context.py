@@ -21,6 +21,7 @@ class TaskContext:
     assets: list[dict] = field(default_factory=list)
     scope_rules: list[dict] = field(default_factory=list)
     constraints: list[dict] = field(default_factory=list)
+    skills: list[dict] = field(default_factory=list)
     anchors: dict[int, set[int]] = field(default_factory=dict)
 
     @property
@@ -93,6 +94,9 @@ def load_task_context(database, task_id):
             (exploration["id"],),
         ).fetchall()
         scope_rules = load_scope_rules(conn, task_id)
+        skills = conn.execute(
+            "SELECT key, name, description, content FROM skills WHERE enabled ORDER BY key",
+        ).fetchall()
 
     anchors = {}
     for row in anchor_rows:
@@ -115,5 +119,6 @@ def load_task_context(database, task_id):
         assets=assets,
         scope_rules=scope_rules,
         constraints=constraints,
+        skills=skills,
         anchors=anchors,
     )

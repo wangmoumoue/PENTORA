@@ -5,6 +5,7 @@ import logging
 
 
 from ..context import load_task_context
+from ..llm_context import llm_call
 from ..llm_utils import extract_json
 from ..store import AgentStore
 from .prompts import GOALS_SYSTEM_PROMPT
@@ -26,7 +27,8 @@ class GoalAgent:
             f"现有范围规则：{json.dumps(context.scope_rules, ensure_ascii=False, default=str)}\n"
             f"现有约束：{json.dumps(context.constraints, ensure_ascii=False, default=str)}\n"
         )
-        response = self.provider.complete(GOALS_SYSTEM_PROMPT, user)
+        with llm_call(context.task_id, "goals"):
+            response = self.provider.complete(GOALS_SYSTEM_PROMPT, user)
         data = extract_json(response.content)
         goals = data.get("goals") or []
         constraints = data.get("constraints") or []

@@ -1,6 +1,6 @@
 # PENTORA
 
-PENTORA 是基于 Python 的自主化渗透测试 Agent 系统，也是 ARTEX 的 Python 实现。项目以 ARTEX 源码为行为和数据模型基准，当前实现覆盖本地文档《执行顺序》和《项目定位》第一至第八阶段：任务与环境配置、Asset Graph、Exploration Graph、信息收集与统一工具、执行安全控制、Agent Engine、Goals/Planner/Worker/Main Agent，以及安全检测、候选发现和受控验证。任务授权范围既保留文本说明，也以结构化范围规则保存；`running` 表示任务已标记为启动。
+PENTORA 是基于 Python 的自主化渗透测试 Agent 系统，也是 ARTEX 的 Python 实现。项目以 ARTEX 源码为行为和数据模型基准，当前实现覆盖本地文档《执行顺序》和《项目定位》第一至第九阶段：任务与环境配置、Asset Graph、Exploration Graph、信息收集与统一工具、执行安全控制、Agent Engine、Goals/Planner/Worker/Main Agent、安全检测与受控验证，以及 Agent 协作增强和结果交付。任务授权范围既保留文本说明，也以结构化范围规则保存；`running` 表示任务已标记为启动。
 
 ## ARTEX 参考源码
 
@@ -207,7 +207,7 @@ Compose 使用 PostgreSQL 16，数据库端口绑定到 `127.0.0.1:5432`，数�
 
 ## 第一至四阶段补充
 
-迁移 15–18 分别补充任务环境、CIDR/URL 资产与 URL 范围、Intent 与执行/证据关联、工具输出 Schema；迁移 19–28 进一步按 ARTEX 对齐任务/探索关系、节点类型与租约、任务模板、索引、Agent 审计字段、Engine 事件/运行表，以及 Finding/证据绑定/复测表。迁移保留既有 PENTORA 扩展。
+迁移 15–18 分别补充任务环境、CIDR/URL 资产与 URL 范围、Intent 与执行/证据关联、工具输出 Schema；迁移 19–29 进一步按 ARTEX 对齐任务/探索关系、节点类型与租约、任务模板、索引、Agent 审计字段、Engine 事件/运行表、Finding/证据绑定/复测表，以及协作、报告、归档、通知、LLM 记录和 MCP 表。迁移保留既有 PENTORA 扩展。
 
 ### 一、任务环境、上下文与结构化日志
 
@@ -227,7 +227,7 @@ PENTORA_TEST_PG_DSN='postgresql://user:password@127.0.0.1:5432/postgres' \
   .venv/bin/python -m pytest -q
 ```
 
-测试会话会用该 DSN 创建 `pentora_test_<随机值>` 数据库，启动 FastAPI 生命周期并执行全部迁移，结束后终止连接并删除测试库。`PENTORA_TEST_PG_DSN` 未设置时回退到 `config.json` 或 `PENTORA_PG_DSN`。测试覆盖任务环境与生命周期、任务选项/分类/补丁/删除、CIDR/URL 资产、根域名与 /24、/48 网段、公司范围归属、发现节点来源、Intent 血缘与 claim 租约、证据引用、目标导入与越界拒绝、DNS/HTTP/靶场清单写回、Planner/Worker/Engine 规划执行、Intent 依赖、工具限流与 target_gate、Engine 事件/运行记录、Goals/Planner/Worker/Main Agent 的 LLM 路径和 fallback，以及安全响应头、目录列表检查、候选 Finding、证据绑定、受控验证和复测。
+测试会话会用该 DSN 创建 `pentora_test_<随机值>` 数据库，启动 FastAPI 生命周期并执行全部迁移，结束后终止连接并删除测试库。`PENTORA_TEST_PG_DSN` 未设置时回退到 `config.json` 或 `PENTORA_PG_DSN`。测试覆盖任务环境与生命周期、任务选项/分类/补丁/删除、CIDR/URL 资产、根域名与 /24、/48 网段、公司范围归属、发现节点来源、Intent 血缘与 claim 租约、证据引用、目标导入与越界拒绝、DNS/HTTP/靶场清单写回、Planner/Worker/Engine 规划执行、Intent 依赖、工具限流与 target_gate、Engine 事件/运行记录、Goals/Planner/Worker/Main Agent 的 LLM 路径和 fallback、安全响应头/目录列表检查、候选 Finding、证据绑定、受控验证和复测，以及 Skills、Side Question、报告、归档、通知、LLM Recorder、资产补充和 MCP 注册。
 
 ### 三、Asset Graph 扩展
 
@@ -251,7 +251,7 @@ PENTORA_TEST_PG_DSN='postgresql://user:password@127.0.0.1:5432/postgres' \
 - 新增采集适配器：`dns_lookup` 使用本地解析器；`http_probe` 只执行 GET/HEAD，不跟随重定向，返回状态码、标题、服务端和长度摘要；`lab_inventory` 将本地靶场资产清单归一化为资产写入。三者都声明可校验的目标集合。
 - 工具执行在调用适配器前加载任务范围和公司范围，逐个目标判断。任一目标越界时整次调用被拒绝并返回 403，同时写入 `tool_usage.status = 'rejected'` 的审计记录，适配器不会被执行。
 - 采集成功后，`pentora/tools/pipeline.py` 在同一事务中把结果写入双图：资产去重/补全并关联任务（来源节点为本次事实）、建立 `resolves_to`/`hosted_on`/`in_network` 等关系、创建 `fact` 节点并锚定资产、写入 `activity` 活动，原始结果通过 `tool_usage.result` 和事实载荷中的 `tool_usage_id` 关联。传入 `intent_id` 时自动建立 `intent --yields--> fact`，`complete_intent` 为真时把 Intent 置为 `done`。
-## 与 ARTEX 源码对齐（迁移 19–28）
+## 与 ARTEX 源码对齐（迁移 19–29）
 
 本次以 ARTEX `db/schema.sql`、`db/tasks.go`、`db/assets.go`、`db/exploration.go` 为基准，补齐了第一至四阶段的核心字段和逻辑。
 
@@ -439,3 +439,70 @@ verify(finding 1, confirmed) -> status=confirmed, verification_status=verified
 ```
 
 测试覆盖安全响应头、目录列表检测、非 lab 环境阻断、Finding 查询/验证、证据绑定和复测登记。
+## 阶段 9：Agent 协作增强与结果交付
+
+### LLM Pool / Recorder
+
+- `agents/providers/pool.py` 提供有序 Provider 池和失败切换。
+- `agents/providers/recording.py` 记录每次 LLM 调用的任务、用途（goals/planner/worker/main_agent）、模型、状态、延迟和错误，不保存密钥或完整提示词。
+- `agents/llm_context.py` 使用 `contextvars` 在 Goals、Planner、Worker、Main Agent 调用处标注任务和用途。
+- API：
+  - `GET /api/llm/calls`
+  - `GET /api/llm/profiles`
+
+### Skills
+
+- 新增 `skills`、`skill_usage` 表。
+- `GET`、`POST /api/skills`，`PUT`、`DELETE /api/skills/{key}`，`POST /api/skills/{key}/use`。
+- 启用中的 Skills 会进入 `TaskContext`，并在 Planner/Main Agent 的中文提示词上下文中提供给模型，作为可复用知识。
+
+### Side Question
+
+- `POST /api/tasks/{task_id}/side-questions` 使用 Main Agent 回答操作者补充问题，并写入 `side_questions`。
+- `GET /api/tasks/{task_id}/side-questions` 查询历史。
+
+### Asset Enrichment
+
+- `POST /api/tasks/{task_id}/assets/{asset_id}/enrich` 创建异步补充任务，默认按资产类型选择 `dns_lookup`、`http_probe` 或 `service_baseline`。
+- `GET /api/tasks/{task_id}/enrichment-jobs` 查看状态、结果和错误。
+- 补充任务仍走统一 `ToolExecutor`，受范围、限流和审计约束。
+
+### Retester
+
+- `POST /api/tasks/{task_id}/findings/{finding_id}/retest` 对已有 Finding 执行受控复测。
+- 复测目标优先取证据快照 URL，其次取资产 URL；根据 `vulnclass` 选择 `security_headers`、`directory_listing` 或 `debug_page` 用例。
+- 复测结果写入 `finding_retests`，verdict 为 `reproduced`、`fixed` 或 `inconclusive`，并生成通知。
+- 复测同样要求 lab 环境，并经过 `ToolExecutor`。
+
+### 报告
+
+- `POST /api/tasks/{task_id}/reports` 生成 Markdown 报告并保存到 `task_reports`。
+- 报告包含任务、环境、授权范围、资产、Finding、证据、Intent、工具调用和最近活动，可追溯到任务、资产、活动和证据。
+- `GET /api/tasks/{task_id}/reports`、`GET /api/tasks/{task_id}/reports/{id}` 查看。
+
+### 归档
+
+- `POST /api/tasks/{task_id}/archive` 生成任务快照，写入 `task_archives` 和 `task_archive_snapshots`。
+- 快照包含任务、环境、范围、探索节点/边/锚点、任务资产、Finding 和证据快照 ID。
+- `GET /api/tasks/{task_id}/archive` 重新查看，`GET /api/archives` 列出归档。
+
+### 通知与 MCP
+
+- `notifications` 表记录 Finding 验证、复测、报告和归档事件。
+- `GET /api/notifications`、`POST /api/notifications/{id}/read`。
+- `mcp_servers`、`mcp_tools_cache` 提供本地 MCP 服务注册和 `tools/list` 发现；MCP URL 仅允许 localhost/127.0.0.1/::1。当前阶段只实现发现和缓存，未把动态 MCP 工具接入执行入口。
+
+### 已验证的协作流程
+
+在 task 2 上实际执行：
+
+```text
+Skills 创建
+Side Question -> Main Agent 回答并记录 llm_calls
+报告生成 -> task_reports + notification
+任务归档 -> task_archives + snapshot + notification
+Finding 2 自动复测 -> finding_retests.verdict=reproduced + notification
+LLM Recorder 记录 main_agent 调用
+```
+
+迁移 29 建立 `llm_calls`、`skills`、`skill_usage`、`side_questions`、`asset_enrichment_jobs`、`task_reports`、`task_archive_snapshots`、`notifications`、`mcp_servers` 和 `mcp_tools_cache`。

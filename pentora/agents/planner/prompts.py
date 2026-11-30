@@ -65,6 +65,10 @@ def render_context(context, limit=40):
     lines.append("约束：")
     for rule in context.constraints[:limit]:
         lines.append(f"- {rule['kind']} {rule['text']}")
+    if context.skills:
+        lines.append("可用技能：")
+        for skill in context.skills[:limit]:
+            lines.append(f"- {skill['key']}: {skill['name']} — {skill['description']}")
     return "\n".join(lines)
 
 
@@ -79,6 +83,7 @@ def build_planner_prompt(context):
         "assets": context.assets,
         "scope_rules": context.scope_rules,
         "constraints": context.constraints,
+        "skills": context.skills,
     }
     return render_context(context) + "\n\n结构化上下文：\n" + json.dumps(
         data, ensure_ascii=False, default=str, indent=2,

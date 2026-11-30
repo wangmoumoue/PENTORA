@@ -10,11 +10,14 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
 
 from .agents.providers.deepseek import build_provider
+from .agents.providers.pool import LLMPool
+from .agents.providers.recording import RecordingProvider
 from .agents.routes import router as agent_router
 from .governance.routes import router as target_approval_router
 from .governance.targets import router as target_scope_router
 from .graphs.exploration.routes import router as exploration_router
 from .graphs.asset.routes import router as asset_graph_router
+from .collaboration.routes import router as collaboration_router
 from .config import Settings
 from .database import Database
 from .tasks.service import InvalidTransition, TaskNotFound, TaskService
@@ -42,7 +45,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await run_in_threadpool(initialize_database)
         app.state.database = database
         app.state.tasks = TaskService(database)
-        app.state.llm = build_provider(config)
+        raw_llm = build_provider(config)
+        app.state.llm = RecordingProvider(database, LLMPool([raw_llm])) if raw_llm else None
         logger.info("PostgreSQL schema ready")
         yield
 
@@ -76,4 +80,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(target_approval_router)
     app.include_router(target_scope_router)
     app.include_router(agent_router)
+    app.include_router(collaboration_router)
     return app

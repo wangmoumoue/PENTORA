@@ -4,6 +4,7 @@ import logging
 
 from ...tools.registry import TOOLS
 from ..contracts import IntentDraft
+from ..llm_context import llm_call
 from ..llm_utils import extract_json
 from .prompts import PLANNER_SYSTEM_PROMPT, build_planner_prompt
 from .rules import RuleBasedPlannerStrategy
@@ -67,9 +68,10 @@ class LLMPlannerStrategy:
         if self.provider is None:
             return self.fallback.plan(context)
         try:
-            response = self.provider.complete(
-                PLANNER_SYSTEM_PROMPT, build_planner_prompt(context),
-            )
+            with llm_call(context.task_id, "planner"):
+                response = self.provider.complete(
+                    PLANNER_SYSTEM_PROMPT, build_planner_prompt(context),
+                )
             return self._parse(context, response.content)
         except Exception:
             logger.exception("LLM planner failed; using deterministic fallback", extra={"task_id": context.task_id})
