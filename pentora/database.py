@@ -3,6 +3,7 @@
 import psycopg
 from psycopg.rows import dict_row
 
+from .agents.schema import AGENT_ENGINE_SCHEMA
 from .governance.schema import TARGET_APPROVAL_SCHEMA
 from .graphs.asset.asset_alignment import ASSET_ALIGNMENT_SCHEMA
 from .graphs.asset.artex_alignment import ASSET_INDEX_ALIGNMENT_SCHEMA
@@ -21,7 +22,12 @@ from .tasks.artex_alignment import TASK_EXPLORATION_ALIGNMENT_SCHEMA
 from .tasks.trigger_alignment import TASK_TRIGGER_ALIGNMENT_SCHEMA
 from .tasks.schema import TASK_ENVIRONMENT_SCHEMA, TASK_MANAGEMENT_SCHEMA
 from .evidence.schema import EVIDENCE_SCHEMA, EVIDENCE_REVIEW_SCHEMA
-from .tools.schema import TOOL_COLLECTION_SCHEMA, TOOL_FOUNDATION_SCHEMA, TOOL_USAGE_ALIGNMENT_SCHEMA
+from .tools.schema import (
+    TOOL_AGENT_ALIGNMENT_SCHEMA,
+    TOOL_COLLECTION_SCHEMA,
+    TOOL_FOUNDATION_SCHEMA,
+    TOOL_USAGE_ALIGNMENT_SCHEMA,
+)
 
 # Serialize initialization across server processes connected to the same database.
 SCHEMA_LOCK = 802737341900931
@@ -75,6 +81,8 @@ MIGRATIONS = {
     23: SCHEMA_FOLLOWUP,
     24: TASK_TRIGGER_ALIGNMENT_SCHEMA,
     25: TASK_CONSTRAINT_ALIGNMENT,
+    26: TOOL_AGENT_ALIGNMENT_SCHEMA,
+    27: AGENT_ENGINE_SCHEMA,
 }
 
 

@@ -42,6 +42,7 @@ class NodeWrite(RequestBody):
     tool_key: Label | None = None
     arguments: dict = Field(default_factory=dict)
     anchor_asset_ids: Annotated[list[PositiveID], Field(max_length=100)] = Field(default_factory=list)
+    depends_on: Annotated[list[PositiveID], Field(max_length=50)] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_state(self):
@@ -84,6 +85,7 @@ class IntentWrite(RequestBody):
     arguments: dict = Field(default_factory=dict)
     goal_node_id: PositiveID | None = None
     anchor_asset_ids: Annotated[list[PositiveID], Field(max_length=100)] = Field(default_factory=list)
+    depends_on: Annotated[list[PositiveID], Field(max_length=50)] = Field(default_factory=list)
 
 
 class IntentClaim(RequestBody):
@@ -109,3 +111,4 @@ class IntentUpdate(RequestBody):
     delete_reason: Description | None = None
     tool_key: Label | None = None
     arguments: dict | None = None
+    depends_on: Annotated[list[PositiveID] | None, Field(max_length=50)] = None

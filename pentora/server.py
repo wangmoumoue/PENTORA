@@ -9,6 +9,8 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
 
+from .agents.providers.deepseek import build_provider
+from .agents.routes import router as agent_router
 from .governance.routes import router as target_approval_router
 from .governance.targets import router as target_scope_router
 from .graphs.exploration.routes import router as exploration_router
@@ -39,6 +41,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await run_in_threadpool(initialize_database)
         app.state.database = database
         app.state.tasks = TaskService(database)
+        app.state.llm = build_provider(config)
         logger.info("PostgreSQL schema ready")
         yield
 
@@ -70,4 +73,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(evidence_router)
     app.include_router(target_approval_router)
     app.include_router(target_scope_router)
+    app.include_router(agent_router)
     return app

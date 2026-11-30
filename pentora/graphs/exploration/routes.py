@@ -62,6 +62,7 @@ def _node_payload(body):
     if body.kind == "intent":
         payload["tool_key"] = body.tool_key
         payload["arguments"] = body.arguments
+        payload["depends_on"] = body.depends_on
     return payload
 
 
@@ -415,6 +416,7 @@ def create_intent(task_id: ResourceID, body: IntentWrite, db: DB):
             "tool_key": body.tool_key,
             "arguments": body.arguments,
             "goal_node_id": body.goal_node_id,
+            "depends_on": body.depends_on,
         }
         row = conn.execute(
             """
@@ -457,6 +459,8 @@ def update_intent(task_id: ResourceID, node_id: ResourceID, body: IntentUpdate, 
             payload["tool_key"] = body.tool_key
         if "arguments" in fields:
             payload["arguments"] = body.arguments or {}
+        if "depends_on" in fields:
+            payload["depends_on"] = body.depends_on or []
         update = {"payload": Jsonb(payload)}
         for column in ("state", "priority", "blocked_reason", "delete_reason"):
             if column in fields:

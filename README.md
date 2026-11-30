@@ -1,6 +1,6 @@
 # PENTORA
 
-PENTORA 是基于 Python 的自主化渗透测试 Agent 系统，也是 ARTEX 的 Python 实现。项目以 ARTEX 源码为行为和数据模型基准，当前实现覆盖本地文档《执行顺序》和《项目定位》第一至第四阶段：任务与环境配置、Asset Graph、Exploration Graph，以及受范围约束的信息收集与统一工具基础。任务授权范围既保留文本说明，也以结构化范围规则保存；`running` 表示任务已标记为启动。
+PENTORA 是基于 Python 的自主化渗透测试 Agent 系统，也是 ARTEX 的 Python 实现。项目以 ARTEX 源码为行为和数据模型基准，当前实现覆盖本地文档《执行顺序》和《项目定位》第一至第四阶段：任务与环境配置、Asset Graph、Exploration Graph，以及受范围约束的信息收集与统一工具基础，并已实现 Planner/Worker/Engine、执行安全策略以及 DeepSeek LLM 驱动的 Goals/Planner/Worker/Main Agent。任务授权范围既保留文本说明，也以结构化范围规则保存；`running` 表示任务已标记为启动。
 
 ## ARTEX 参考源码
 
@@ -207,7 +207,7 @@ Compose 使用 PostgreSQL 16，数据库端口绑定到 `127.0.0.1:5432`，数�
 
 ## 第一至四阶段补充
 
-迁移 15–18 分别补充任务环境、CIDR/URL 资产与 URL 范围、Intent 与执行/证据关联、工具输出 Schema；迁移 19–23 进一步按 ARTEX 对齐任务/探索关系、节点类型与租约、任务模板和索引。迁移保留既有 PENTORA 扩展。
+迁移 15–18 分别补充任务环境、CIDR/URL 资产与 URL 范围、Intent 与执行/证据关联、工具输出 Schema；迁移 19–27 进一步按 ARTEX 对齐任务/探索关系、节点类型与租约、任务模板、索引、Agent 审计字段和 Engine 事件/运行表。迁移保留既有 PENTORA 扩展。
 
 ### 一、任务环境、上下文与结构化日志
 
@@ -227,7 +227,7 @@ PENTORA_TEST_PG_DSN='postgresql://user:password@127.0.0.1:5432/postgres' \
   .venv/bin/python -m pytest -q
 ```
 
-测试会话会用该 DSN 创建 `pentora_test_<随机值>` 数据库，启动 FastAPI 生命周期并执行全部迁移，结束后终止连接并删除测试库。`PENTORA_TEST_PG_DSN` 未设置时回退到 `config.json` 或 `PENTORA_PG_DSN`。测试覆盖任务环境与生命周期、任务选项/分类/补丁/删除、CIDR/URL 资产、根域名与 /24、/48 网段、公司范围归属、发现节点来源、Intent 血缘与 claim 租约、证据引用、目标导入与越界拒绝、DNS/HTTP/靶场清单写回。
+测试会话会用该 DSN 创建 `pentora_test_<随机值>` 数据库，启动 FastAPI 生命周期并执行全部迁移，结束后终止连接并删除测试库。`PENTORA_TEST_PG_DSN` 未设置时回退到 `config.json` 或 `PENTORA_PG_DSN`。测试覆盖任务环境与生命周期、任务选项/分类/补丁/删除、CIDR/URL 资产、根域名与 /24、/48 网段、公司范围归属、发现节点来源、Intent 血缘与 claim 租约、证据引用、目标导入与越界拒绝、DNS/HTTP/靶场清单写回、Planner/Worker/Engine 规划执行、Intent 依赖、工具限流与 target_gate、Engine 事件/运行记录，以及 Goals/Planner/Worker/Main Agent 的 LLM 路径和 fallback。
 
 ### 三、Asset Graph 扩展
 
@@ -251,7 +251,7 @@ PENTORA_TEST_PG_DSN='postgresql://user:password@127.0.0.1:5432/postgres' \
 - 新增采集适配器：`dns_lookup` 使用本地解析器；`http_probe` 只执行 GET/HEAD，不跟随重定向，返回状态码、标题、服务端和长度摘要；`lab_inventory` 将本地靶场资产清单归一化为资产写入。三者都声明可校验的目标集合。
 - 工具执行在调用适配器前加载任务范围和公司范围，逐个目标判断。任一目标越界时整次调用被拒绝并返回 403，同时写入 `tool_usage.status = 'rejected'` 的审计记录，适配器不会被执行。
 - 采集成功后，`pentora/tools/pipeline.py` 在同一事务中把结果写入双图：资产去重/补全并关联任务（来源节点为本次事实）、建立 `resolves_to`/`hosted_on`/`in_network` 等关系、创建 `fact` 节点并锚定资产、写入 `activity` 活动，原始结果通过 `tool_usage.result` 和事实载荷中的 `tool_usage_id` 关联。传入 `intent_id` 时自动建立 `intent --yields--> fact`，`complete_intent` 为真时把 Intent 置为 `done`。
-## 与 ARTEX 源码对齐（迁移 19–23）
+## 与 ARTEX 源码对齐（迁移 19–27）
 
 本次以 ARTEX `db/schema.sql`、`db/tasks.go`、`db/assets.go`、`db/exploration.go` 为基准，补齐了第一至四阶段的核心字段和逻辑。
 
@@ -283,3 +283,105 @@ PENTORA_TEST_PG_DSN='postgresql://user:password@127.0.0.1:5432/postgres' \
 - `tool_usage` 去掉指向任务、探索、工具、节点的外键，保留 ARTEX “调用统计不随对象删除而消失”的行为；节点/Intent 仍由触发器校验属于同一探索。
 - PENTORA 保留的扩展字段：`tasks.scope` 文本、`assets` 的 `cidr`/`url` 类型、公司/任务范围的 `url` 规则、`tools.output_schema`/`category`、`tool_usage` 结果列、任务证据与审核表。
 - 第一至四阶段没有 agent 提示词或 prompt 模板，因此本次没有需要翻译的英文提示词；后续实现 Goals/Planner/Worker 时再按中文提示词接入。
+## Agent、执行安全与 Engine（阶段 5–7）
+
+Agent 代码位于 `pentora/agents/`，按角色和基础设施拆分：
+
+```
+agents/
+  contracts.py          # IntentDraft、PlanResult、WorkerResult、策略协议
+  context.py            # 任务/探索/资产/范围快照
+  store.py              # Intent 创建、claim/settle、心跳、事件、运行记录
+  goals/
+    agent.py            # Goals：目标拆解与约束提取
+    prompts.py          # 中文 Goals 提示词
+  planner/
+    planner.py          # Planner 主流程
+    rules.py            # 确定性规则策略（LLM 不可用时的 fallback）
+    llm.py              # DeepSeek/LLM Planner 策略
+    prompts.py          # 中文 Planner 提示词
+  worker/
+    worker.py           # claim、心跳、重试、settle
+    rules.py            # 确定性工具选择
+    llm.py              # DeepSeek/LLM Worker 策略
+    prompts.py          # 中文 Worker 提示词
+  main_agent.py         # Main Agent 操作者交互
+  engine/
+    engine.py           # Planner + Worker 池 + 生命周期 + 事件
+    events.py           # 进程内事件总线
+  providers/
+    base.py             # LLMProvider 协议
+    deepseek.py         # DeepSeek OpenAI-compatible Provider
+  service.py            # 应用服务
+  routes.py             # Agent HTTP API
+  schema.py             # agent_runs / agent_events / tool_usage 状态迁移
+```
+
+### 阶段 5：执行安全与审计
+
+- `ToolPolicy`（`pentora/governance/policy.py`）在工具执行前检查：
+  - 工具 allowlist：`PENTORA_TOOL_ALLOWLIST`；
+  - 任务状态：Agent 执行要求任务为 `running`；
+  - 每个任务每分钟调用上限：`PENTORA_TOOL_RATE_LIMIT`；
+  - 每个任务并发工具上限：`PENTORA_TOOL_MAX_CONCURRENCY`；
+  - 单次工具最长执行时间：`PENTORA_TOOL_TIMEOUT_SECONDS`；
+  - `target_gate=true` 时，Intent 锚定资产必须存在最近一次 `approved` 审批。
+- 工具调用先写入 `tool_usage.status='running'`，结束后更新为 `success`、`error`、`timeout`、`rejected`、`rate_limited` 或 `blocked`，因此执行中的调用也可见、可审计。
+- 执行中任务被暂停/停止时，结果写回前再次检查任务状态，不把结果写入双图。
+- 工具调用仍统一经过 `ToolExecutor`，记录 `agent_key`（worker 身份）、`node_id`、`intent_id`、原始结果、错误和耗时。
+- 证据导入、审批历史和 `tool_usage` 查询接口保持可用。
+
+### 阶段 6：Agent Engine
+
+- `agent_runs` 记录每次 `run` 的生命周期、最大 Worker/轮次、轮次和结束状态。
+- `agent_events` 记录 `plan.completed`、`worker.result`、`intent.reclaimed` 等事件；`AgentEventBus` 提供进程内订阅/发布。
+- Engine 每轮先回收心跳过期的 `running` Intent，再运行 Planner，然后用多个 Worker 并发领取。
+- Worker 执行期间发送心跳；claim TTL 由 `PENTORA_INTENT_TTL_SECONDS` 控制。
+- 支持 Intent `depends_on`：依赖未 `done` 的 Intent 不会被 claim；依赖完成后才进入可执行队列。
+- Worker 支持有限次重试（`retries`），超时、异常、范围拒绝、策略拒绝分别记录并 settle。
+- `run` 会检查任务暂停/停止状态，Worker 在暂停时释放 claim，停止后不再写回结果。
+- API 增加 `GET /events`、`GET /runs`，`/round` 和 `/run` 支持 `retries`。
+
+### 阶段 7：核心 Agent 角色
+
+- **Goals**：`POST /goals` 通过 DeepSeek/LLM 将任务目标拆成 goal 和 allow/deny 约束；模型不可用时回退为任务 goal 的单目标。
+- **Planner**：`LLMPlannerStrategy` 读取任务、探索图、资产、范围和约束，生成结构化 Intent；输出不符合工具 Schema 时回退到规则 Planner。
+- **Worker**：`LLMWorkerStrategy` 选择已注册工具和结构化参数；越界、未知工具或模型不可用时回退到规则 Worker。
+- **Main Agent**：`POST /message` 结合当前探索上下文回答操作者问题，并记录 `main_message` 活动；无模型时返回任务状态摘要。
+- **Context**：`context.py` 提供任务、goal、fact、intent、资产、范围、约束和锚点的统一快照；Planner/Worker/Main Agent 的中文提示词都在对应 `prompts.py`。
+
+### DeepSeek 配置
+
+`config.json`（已被 `.gitignore` 忽略）或环境变量配置：
+
+```json
+{
+  "llm": {
+    "api_key": "replace-with-your-deepseek-api-key",
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-chat",
+    "timeout_seconds": 60,
+    "temperature": 0.2
+  }
+}
+```
+
+环境变量：`PENTORA_LLM_API_KEY`、`PENTORA_LLM_BASE_URL`、`PENTORA_LLM_MODEL`、`PENTORA_LLM_TIMEOUT_SECONDS`、`PENTORA_LLM_TEMPERATURE`。没有配置密钥时自动使用确定性规则策略。API 密钥不会写入代码或日志。
+
+### Agent API
+
+路径以 `/api/tasks/{task_id}/agents` 开头，执行类接口要求任务处于 `running`：
+
+| 方法和路径 | 用途 |
+| --- | --- |
+| `GET /status` | 查看 goal/fact/intent/覆盖资产统计和 LLM 状态 |
+| `POST /goals` | 运行 Goals，拆解目标和约束 |
+| `POST /plan` | 运行一轮 Planner，生成 Intent |
+| `POST /worker` | 领取并执行一个 Intent；可传 `owner`、`intent_id`、`retries` |
+| `POST /round` | 一轮 Planner + 多个 Worker，`max_workers` 为 1–8 |
+| `POST /run` | 有限轮次自动规划/执行，返回运行记录和轮次结果 |
+| `POST /message` | Main Agent 回答操作者问题 |
+| `GET /events` | 分页查询 Agent 事件 |
+| `GET /runs` | 分页查询 Engine 运行记录 |
+
+迁移 27 建立 `agent_runs`、`agent_events`，扩展 `tool_usage` 状态并增加执行中索引；迁移 26 允许记录 `agent_key`。Agent 的工具调用始终经过统一执行入口，不能绕过范围校验、策略检查和审计。

@@ -37,6 +37,13 @@ TOOL_FOUNDATION_SCHEMA = (
 
 # Separate output schemas and a category make collection adapters discoverable
 # and let the execution endpoint validate every normalized result.
+TOOL_AGENT_ALIGNMENT_SCHEMA = (
+    """
+    ALTER TABLE tool_usage DROP CONSTRAINT IF EXISTS tool_usage_agent_key_check
+    """,
+)
+
+
 TOOL_USAGE_ALIGNMENT_SCHEMA = (
     """
     ALTER TABLE tool_usage
