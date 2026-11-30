@@ -1,15 +1,36 @@
 """Task-scoped API for manual exploration records and asset coverage."""
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from typing import Annotated
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from psycopg import errors, sql
 from psycopg.types.json import Jsonb
 
-from ...api import DB, Cursor, PageSize, ResourceID, require_json
-from .models import ActivityWrite, ConstraintWrite, EdgeKind, EdgeWrite, ExplorationStatus, NodeWrite
+from ...api import DB, MAX_ID, Cursor, PageSize, ResourceID, require_json
+from .models import (
+    ActivityWrite,
+    ConstraintWrite,
+    EdgeKind,
+    EdgeWrite,
+    ExplorationStatus,
+    IntentClaim,
+    IntentHeartbeat,
+    IntentSettle,
+    IntentState,
+    IntentUpdate,
+    IntentWrite,
+    NodeWrite,
+)
 
+SnapshotID = Annotated[str, Path(pattern=r"^[a-f0-9]{32}$")]
 router = APIRouter(prefix="/api/tasks/{task_id}/exploration", tags=["Exploration Graph"])
 JSON = [Depends(require_json)]
-FINISHED = {"met", "abandoned", "confirmed", "dismissed", "consumed"}
+FINISHED = {
+    "met", "abandoned", "confirmed", "dismissed", "consumed",
+    "done", "blocked", "exhausted", "stopped", "deleted", "superseded",
+}
+INTENT_FINISHED = {"done", "blocked", "exhausted", "stopped", "deleted"}
 
 
 def require_row(row, resource):
@@ -19,9 +40,13 @@ def require_row(row, resource):
 
 
 def exploration(conn, task_id, *, lock=False):
-    query = "SELECT * FROM explorations WHERE task_id = %s"
+    query = """
+        SELECT e.* FROM explorations e
+        JOIN tasks t ON t.exploration_id = e.id
+        WHERE t.id = %s
+    """
     if lock:
-        query += " FOR UPDATE"
+        query += " FOR UPDATE OF e"
     return require_row(conn.execute(query, (task_id,)).fetchone(), "exploration")
 
 
@@ -30,6 +55,14 @@ def node(conn, exploration_id, node_id):
         "SELECT * FROM exploration_nodes WHERE exploration_id = %s AND id = %s",
         (exploration_id, node_id),
     ).fetchone(), "node")
+
+
+def _node_payload(body):
+    payload = {"summary": body.summary, "detail": body.detail}
+    if body.kind == "intent":
+        payload["tool_key"] = body.tool_key
+        payload["arguments"] = body.arguments
+    return payload
 
 
 def log_activity(conn, exploration_id, kind, summary, *, node_id=None, detail="", is_error=False):
@@ -87,12 +120,15 @@ def create_node(task_id: ResourceID, body: NodeWrite, db: DB):
         row = conn.execute(
             """
             INSERT INTO exploration_nodes (
-                exploration_id, kind, state, payload, priority, owner, blocked_reason, delete_reason, completed_at
+                exploration_id, kind, state, payload, priority, origin, owner,
+                blocked_reason, delete_reason, completed_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN now() END) RETURNING *
-            """, (exp_id, body.kind, body.state, Jsonb({"summary": body.summary, "detail": body.detail}),
-                  body.priority, body.owner, body.blocked_reason, body.delete_reason, body.state in FINISHED),
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN now() END) RETURNING *
+            """, (exp_id, body.kind, body.state, Jsonb(_node_payload(body)),
+                  body.priority, body.origin or "manual", body.owner, body.blocked_reason,
+                  body.delete_reason, body.state in FINISHED),
         ).fetchone()
+        attach_anchors(conn, row["id"], body.anchor_asset_ids)
         log_activity(conn, exp_id, "node_created", body.summary, node_id=row["id"])
         return row
 
@@ -101,8 +137,19 @@ def create_node(task_id: ResourceID, body: NodeWrite, db: DB):
 def update_node(task_id: ResourceID, node_id: ResourceID, body: NodeWrite, db: DB):
     with db.connect() as conn:
         exp_id = exploration(conn, task_id)["id"]
-        update = body.model_dump(exclude_unset=True, exclude={"summary", "detail"})
-        update["payload"] = Jsonb({"summary": body.summary, "detail": body.detail})
+        current = node(conn, exp_id, node_id)
+        payload = _node_payload(body)
+        if body.kind == "intent":
+            previous = current["payload"] or {}
+            if "tool_key" not in body.model_fields_set:
+                payload["tool_key"] = previous.get("tool_key")
+            if "arguments" not in body.model_fields_set:
+                payload["arguments"] = previous.get("arguments", {})
+        update = body.model_dump(
+            exclude_unset=True,
+            exclude={"summary", "detail", "tool_key", "arguments", "anchor_asset_ids"},
+        )
+        update["payload"] = Jsonb(payload)
         assignments = sql.SQL(", ").join(
             sql.SQL("{} = %s").format(sql.Identifier(column)) for column in update
         )
@@ -114,6 +161,7 @@ def update_node(task_id: ResourceID, node_id: ResourceID, body: NodeWrite, db: D
                 WHERE exploration_id = %s AND id = %s RETURNING *
             """).format(assignments), [*update.values(), body.state in FINISHED, exp_id, node_id],
         ).fetchone(), "node")
+        attach_anchors(conn, node_id, body.anchor_asset_ids)
         log_activity(conn, exp_id, "node_updated", body.summary, node_id=node_id)
         return row
 
@@ -303,3 +351,317 @@ def create_session(task_id: ResourceID, db: DB):
             RETURNING *
             """, (exp_id, exp_id),
         ).fetchone()
+
+def intent_node(conn, exploration_id, node_id, *, lock=False):
+    query = """
+        SELECT * FROM exploration_nodes
+        WHERE exploration_id = %s AND id = %s AND kind = 'intent'
+    """
+    if lock:
+        query += " FOR UPDATE"
+    return require_row(conn.execute(query, (exploration_id, node_id)).fetchone(), "intent")
+
+
+def require_asset(conn, asset_id):
+    return require_row(conn.execute("SELECT id FROM assets WHERE id = %s", (asset_id,)).fetchone(), "asset")
+
+
+def attach_anchors(conn, node_id, asset_ids):
+    for asset_id in asset_ids:
+        require_asset(conn, asset_id)
+        conn.execute(
+            "INSERT INTO exploration_anchors (node_id, asset_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+            (node_id, asset_id),
+        )
+
+
+@router.get("/intents")
+def list_intents(
+    task_id: ResourceID, db: DB, state: IntentState | None = None,
+    after_id: Cursor = 0, limit: PageSize = 50,
+):
+    with db.connect() as conn:
+        exp_id = exploration(conn, task_id)["id"]
+        query = "SELECT * FROM exploration_nodes WHERE exploration_id = %s AND kind = 'intent' AND id > %s"
+        params = [exp_id, after_id]
+        if state is not None:
+            query += " AND state = %s"
+            params.append(state)
+        return conn.execute(query + " ORDER BY id LIMIT %s", [*params, limit]).fetchall()
+
+
+@router.get("/intents/{node_id}")
+def get_intent(task_id: ResourceID, node_id: ResourceID, db: DB):
+    with db.connect() as conn:
+        return intent_node(conn, exploration(conn, task_id)["id"], node_id)
+
+
+@router.post("/intents", status_code=201, dependencies=JSON)
+def create_intent(task_id: ResourceID, body: IntentWrite, db: DB):
+    with db.connect() as conn:
+        exp_id = exploration(conn, task_id)["id"]
+        if body.tool_key is not None:
+            require_row(conn.execute("SELECT key FROM tools WHERE key = %s", (body.tool_key,)).fetchone(), "tool")
+        if body.goal_node_id is not None:
+            goal = require_row(conn.execute(
+                "SELECT kind FROM exploration_nodes WHERE exploration_id = %s AND id = %s",
+                (exp_id, body.goal_node_id),
+            ).fetchone(), "goal")
+            if goal["kind"] != "goal":
+                raise HTTPException(422, "goal_node_id must refer to a goal node")
+        payload = {
+            "summary": body.summary,
+            "detail": body.detail,
+            "tool_key": body.tool_key,
+            "arguments": body.arguments,
+            "goal_node_id": body.goal_node_id,
+        }
+        row = conn.execute(
+            """
+            INSERT INTO exploration_nodes (
+                exploration_id, kind, state, payload, priority, origin, completed_at
+            ) VALUES (%s, 'intent', %s, %s, %s, %s, CASE WHEN %s THEN now() END)
+            RETURNING *
+            """, (exp_id, body.state, Jsonb(payload), body.priority,
+                  body.origin or "planner", body.state in INTENT_FINISHED),
+        ).fetchone()
+        if body.goal_node_id is not None:
+            conn.execute(
+                """
+                INSERT INTO exploration_edges (exploration_id, src_id, rel, dst_id)
+                VALUES (%s, %s, 'spawns', %s)
+                ON CONFLICT DO NOTHING
+                """, (exp_id, body.goal_node_id, row["id"]),
+            )
+        attach_anchors(conn, row["id"], body.anchor_asset_ids)
+        log_activity(conn, exp_id, "intent_created", body.summary, node_id=row["id"])
+        return row
+
+
+@router.put("/intents/{node_id}", dependencies=JSON)
+def update_intent(task_id: ResourceID, node_id: ResourceID, body: IntentUpdate, db: DB):
+    with db.connect() as conn:
+        exp_id = exploration(conn, task_id)["id"]
+        current = intent_node(conn, exp_id, node_id, lock=True)
+        fields = body.model_fields_set
+        payload = dict(current["payload"])
+        if "summary" in fields:
+            if body.summary is None:
+                raise HTTPException(422, "summary cannot be null")
+            payload["summary"] = body.summary
+        if "detail" in fields:
+            payload["detail"] = body.detail or ""
+        if "tool_key" in fields:
+            if body.tool_key is not None:
+                require_row(conn.execute("SELECT key FROM tools WHERE key = %s", (body.tool_key,)).fetchone(), "tool")
+            payload["tool_key"] = body.tool_key
+        if "arguments" in fields:
+            payload["arguments"] = body.arguments or {}
+        update = {"payload": Jsonb(payload)}
+        for column in ("state", "priority", "blocked_reason", "delete_reason"):
+            if column in fields:
+                value = getattr(body, column)
+                if value is None and column in ("state", "priority"):
+                    raise HTTPException(422, f"{column} cannot be null")
+                update[column] = value
+        state = update.get("state", current["state"])
+        assignments = []
+        values = []
+        for column, value in update.items():
+            if column == "completed_at":
+                continue
+            assignments.append(sql.SQL("{} = %s").format(sql.Identifier(column)))
+            values.append(value)
+        assignments.append(
+            sql.SQL("completed_at = CASE WHEN %s THEN COALESCE(completed_at, now()) ELSE NULL END")
+        )
+        values.append(state in INTENT_FINISHED)
+        row = conn.execute(
+            sql.SQL("UPDATE exploration_nodes SET {} WHERE id = %s RETURNING *").format(
+                sql.SQL(", ").join(assignments),
+            ), [*values, node_id],
+        ).fetchone()
+        log_activity(conn, exp_id, "intent_updated", payload.get("summary", ""), node_id=node_id)
+        return row
+
+
+@router.get("/results")
+def list_results(
+    task_id: ResourceID, db: DB,
+    node_id: Annotated[int, Query(ge=1, le=MAX_ID)] | None = None,
+    intent_id: Annotated[int, Query(ge=1, le=MAX_ID)] | None = None,
+    after_id: Cursor = 0, limit: PageSize = 50,
+):
+    with db.connect() as conn:
+        exp_id = exploration(conn, task_id)["id"]
+        query = "SELECT * FROM tool_usage WHERE exploration_id = %s AND id > %s"
+        params = [exp_id, after_id]
+        if node_id is not None:
+            query += " AND node_id = %s"
+            params.append(node_id)
+        if intent_id is not None:
+            query += " AND intent_id = %s"
+            params.append(intent_id)
+        return conn.execute(query + " ORDER BY id LIMIT %s", [*params, limit]).fetchall()
+
+
+@router.get("/graph")
+def exploration_graph(task_id: ResourceID, db: DB):
+    """Return nodes, edges, anchors, evidence references and tool results at once."""
+    with db.connect() as conn:
+        current = exploration(conn, task_id)
+        nodes = conn.execute(
+            "SELECT * FROM exploration_nodes WHERE exploration_id = %s ORDER BY id", (current["id"],),
+        ).fetchall()
+        edges = conn.execute(
+            """
+            SELECT * FROM exploration_edges WHERE exploration_id = %s
+            ORDER BY src_id, rel, dst_id
+            """, (current["id"],),
+        ).fetchall()
+        anchors = conn.execute(
+            """
+            SELECT a.node_id, a.asset_id, r.type, r.identifier
+            FROM exploration_anchors a
+            JOIN exploration_nodes n ON n.id = a.node_id
+            JOIN asset_api_records r ON r.id = a.asset_id
+            WHERE n.exploration_id = %s
+            ORDER BY a.node_id, a.asset_id
+            """, (current["id"],),
+        ).fetchall()
+        evidence = conn.execute(
+            """
+            SELECT e.node_id, e.snapshot_id, s.url, s.method, s.status, s.captured_at, e.created_at
+            FROM exploration_evidence_refs e
+            JOIN exploration_nodes n ON n.id = e.node_id
+            JOIN traffic_evidence_snapshots s ON s.id = e.snapshot_id
+            WHERE n.exploration_id = %s
+            ORDER BY e.node_id, e.snapshot_id
+            """, (current["id"],),
+        ).fetchall()
+        results = conn.execute(
+            """
+            SELECT id, ts, tool_key, node_id, intent_id, status, error, duration_ms, result
+            FROM tool_usage WHERE exploration_id = %s ORDER BY id
+            """, (current["id"],),
+        ).fetchall()
+        return {
+            "exploration": current,
+            "nodes": nodes,
+            "edges": edges,
+            "anchors": anchors,
+            "evidence": evidence,
+            "results": results,
+        }
+
+
+@router.get("/nodes/{node_id}/evidence")
+def list_node_evidence(
+    task_id: ResourceID, node_id: ResourceID, db: DB,
+    after_snapshot: str | None = None, limit: PageSize = 50,
+):
+    with db.connect() as conn:
+        exp_id = exploration(conn, task_id)["id"]
+        node(conn, exp_id, node_id)
+        return conn.execute(
+            """
+            SELECT e.node_id, e.snapshot_id, s.url, s.method, s.status, s.captured_at, e.created_at
+            FROM exploration_evidence_refs e
+            JOIN traffic_evidence_snapshots s ON s.id = e.snapshot_id
+            WHERE e.node_id = %s AND e.snapshot_id > %s
+            ORDER BY e.snapshot_id LIMIT %s
+            """, (node_id, after_snapshot or "", limit),
+        ).fetchall()
+
+
+@router.put("/nodes/{node_id}/evidence/{snapshot_id}", dependencies=JSON)
+def attach_node_evidence(task_id: ResourceID, node_id: ResourceID, snapshot_id: SnapshotID, db: DB):
+    with db.connect() as conn:
+        exp_id = exploration(conn, task_id)["id"]
+        node(conn, exp_id, node_id)
+        require_row(conn.execute(
+            "SELECT 1 FROM task_evidence_snapshots WHERE task_id = %s AND snapshot_id = %s",
+            (task_id, snapshot_id),
+        ).fetchone(), "evidence")
+        return conn.execute(
+            """
+            INSERT INTO exploration_evidence_refs (node_id, task_id, snapshot_id)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (node_id, snapshot_id) DO UPDATE SET task_id = EXCLUDED.task_id
+            RETURNING *
+            """, (node_id, task_id, snapshot_id),
+        ).fetchone()
+
+
+@router.delete("/nodes/{node_id}/evidence/{snapshot_id}", status_code=204)
+def detach_node_evidence(task_id: ResourceID, node_id: ResourceID, snapshot_id: SnapshotID, db: DB):
+    with db.connect() as conn:
+        exp_id = exploration(conn, task_id)["id"]
+        node(conn, exp_id, node_id)
+        require_row(conn.execute(
+            """
+            DELETE FROM exploration_evidence_refs WHERE node_id = %s AND snapshot_id = %s
+            RETURNING snapshot_id
+            """, (node_id, snapshot_id),
+        ).fetchone(), "evidence reference")
+    return Response(status_code=204)
+@router.post("/intents/{node_id}/claim", dependencies=JSON)
+def claim_intent(task_id: ResourceID, node_id: ResourceID, body: IntentClaim, db: DB):
+    with db.connect() as conn:
+        exp_id = exploration(conn, task_id)["id"]
+        current = intent_node(conn, exp_id, node_id, lock=True)
+        if current["state"] not in ("open", "paused"):
+            raise HTTPException(409, "intent is not claimable")
+        token = uuid4().hex
+        row = conn.execute(
+            """
+            UPDATE exploration_nodes SET state = 'running', owner = %s,
+                unclaim_token = %s, last_heartbeat_at = now(),
+                content_version = content_version + 1
+            WHERE id = %s RETURNING *
+            """, (body.owner, token, node_id),
+        ).fetchone()
+        log_activity(conn, exp_id, "intent_claimed", f"Claimed by {body.owner}", node_id=node_id)
+        return {**row, "claim_token": token}
+
+
+@router.post("/intents/{node_id}/heartbeat", dependencies=JSON)
+def heartbeat_intent(task_id: ResourceID, node_id: ResourceID, body: IntentHeartbeat, db: DB):
+    with db.connect() as conn:
+        exp_id = exploration(conn, task_id)["id"]
+        intent_node(conn, exp_id, node_id)
+        row = conn.execute(
+            """
+            UPDATE exploration_nodes SET last_heartbeat_at = now(),
+                content_version = content_version + 1
+            WHERE id = %s AND kind = 'intent' AND state = 'running' AND unclaim_token = %s
+            RETURNING *
+            """, (node_id, body.token),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(409, "intent claim token is not active")
+        return row
+
+
+@router.post("/intents/{node_id}/settle", dependencies=JSON)
+def settle_intent(task_id: ResourceID, node_id: ResourceID, body: IntentSettle, db: DB):
+    if body.state not in INTENT_FINISHED:
+        raise HTTPException(422, "settle state must be terminal")
+    with db.connect() as conn:
+        exp_id = exploration(conn, task_id)["id"]
+        intent_node(conn, exp_id, node_id)
+        row = conn.execute(
+            """
+            UPDATE exploration_nodes SET state = %s, unclaim_token = NULL,
+                last_heartbeat_at = NULL, completed_at = COALESCE(completed_at, now()),
+                blocked_reason = CASE WHEN %s = 'blocked' THEN %s ELSE blocked_reason END,
+                delete_reason = CASE WHEN %s = 'deleted' THEN %s ELSE delete_reason END,
+                content_version = content_version + 1
+            WHERE id = %s AND kind = 'intent' AND unclaim_token = %s
+            RETURNING *
+            """, (body.state, body.state, body.reason, body.state, body.reason, node_id, body.token),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(409, "intent claim token is not active")
+        log_activity(conn, exp_id, "intent_settled", f"Intent {body.state}", node_id=node_id)
+        return row

@@ -123,6 +123,8 @@ ASSET_ALIGNMENT_SCHEMA = (
 IDENTITIES = {
     "uq_av2_root_domain": ("type = 'root_domain' AND domain = %s", ("domain",)),
     "uq_av2_ip": ("type = 'ip' AND ip = %s", ("ip",)),
+    "uq_av2_cidr": ("type = 'cidr' AND c_segment = %s", ("c_segment",)),
+    "uq_av2_url": ("type = 'url' AND url = %s", ("url",)),
     "uq_av2_subdomain": (
         "type = 'subdomain' AND domain = %s AND COALESCE(record_type, '') = COALESCE(%s, '')",
         ("domain", "record_type"),
@@ -143,6 +145,10 @@ def fallback_key(asset):
     match asset["type"]:
         case "app":
             incomplete = asset["bundle_id"] is None and asset["app_name"] is None
+        case "cidr":
+            incomplete = asset["c_segment"] is None
+        case "url":
+            incomplete = asset["url"] is None
         case "endpoint":
             incomplete = asset["url"] is None or asset["method"] is None
         case "service":

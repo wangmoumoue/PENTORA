@@ -97,3 +97,39 @@ TASK_MANAGEMENT_SCHEMA = (
     """,
     "CREATE INDEX task_relations_source ON task_relations (source_task_id)",
 )
+
+# Task-level execution environment. The identifier is kept separate from the
+# free-form configuration object so a task can be reproduced against the same
+# lab profile without parsing the task description or scope text.
+TASK_ENVIRONMENT_SCHEMA = (
+    """
+    CREATE TABLE task_environments (
+        task_id BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        environment TEXT NOT NULL CHECK (length(btrim(environment)) > 0),
+        config JSONB NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(config) = 'object'),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """,
+    """
+    INSERT INTO task_environments (task_id, environment, config)
+    SELECT id, 'lab', '{}' FROM tasks
+    """,
+    """
+    CREATE FUNCTION create_task_environment() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO task_environments (task_id, environment, config)
+        VALUES (NEW.id, 'lab', '{}');
+        RETURN NEW;
+    END;
+    $$
+    """,
+    """
+    CREATE TRIGGER tasks_create_environment AFTER INSERT ON tasks
+    FOR EACH ROW EXECUTE FUNCTION create_task_environment()
+    """,
+    """
+    CREATE TRIGGER task_environments_updated_at BEFORE UPDATE ON task_environments
+    FOR EACH ROW EXECUTE FUNCTION catalog_set_updated_at()
+    """,
+)

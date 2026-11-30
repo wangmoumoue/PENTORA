@@ -53,7 +53,7 @@ def review_scope(task_id: ResourceID, asset_id: ResourceID, db: DB):
     with db.connect() as conn:
         asset = conn.execute(
             """
-            SELECT a.id, a.domain, a.ip FROM task_asset_links l
+            SELECT a.id, a.type, a.domain, a.ip, a.c_segment, a.url FROM task_asset_links l
             JOIN assets a ON a.id = l.asset_id WHERE l.task_id = %s AND l.asset_id = %s
             """, (task_id, asset_id),
         ).fetchone()
@@ -61,8 +61,9 @@ def review_scope(task_id: ResourceID, asset_id: ResourceID, db: DB):
             raise HTTPException(404, "asset is not registered to this task")
         rules = conn.execute(
             """
-            SELECT id, kind, domain, net FROM task_scope
-            WHERE task_id = %s AND source = 'manual' AND kind IN ('root_domain', 'subdomain', 'ip', 'cidr')
+            SELECT id, kind, domain, net, url FROM task_scope
+            WHERE task_id = %s
+              AND kind IN ('root_domain', 'subdomain', 'ip', 'cidr', 'url')
             ORDER BY id
             """, (task_id,),
         ).fetchall()

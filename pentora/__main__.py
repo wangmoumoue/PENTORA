@@ -1,19 +1,15 @@
 """Start the local PENTORA server."""
 
-import logging
-
 import uvicorn
 
 from .config import Settings
+from .logging import configure_logging
 from .server import create_app
 
 
 def main():
     settings = Settings.load()
-    logging.basicConfig(
-        level=settings.log_level,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
+    configure_logging(settings.log_level, settings.log_format)
     uvicorn.run(
         create_app(settings),
         host="127.0.0.1",

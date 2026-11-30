@@ -10,12 +10,14 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
 
 from .governance.routes import router as target_approval_router
+from .governance.targets import router as target_scope_router
 from .graphs.exploration.routes import router as exploration_router
 from .graphs.asset.routes import router as asset_graph_router
 from .config import Settings
 from .database import Database
 from .tasks.service import InvalidTransition, TaskNotFound, TaskService
 from .evidence.routes import router as evidence_router
+from .tasks.categories import router as task_category_router
 from .tasks.routes import router as task_router
 from .tools.catalog import seed_catalog
 from .tools.routes import router as offline_tools_router
@@ -61,9 +63,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"status": "ok"}
 
     app.include_router(task_router)
+    app.include_router(task_category_router)
     app.include_router(asset_graph_router)
     app.include_router(exploration_router)
     app.include_router(offline_tools_router)
     app.include_router(evidence_router)
     app.include_router(target_approval_router)
+    app.include_router(target_scope_router)
     return app

@@ -1,0 +1,54 @@
+"""Authorized target import and scope matching endpoints."""
+
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import Field, ValidationError
+
+from ..api import DB, ResourceID, require_json
+from ..graphs.asset.models import ScopeWrite
+from ..graphs.asset.scope import ScopeStore
+from ..graphs.common import Description, RequestBody
+from ..tasks.service import TaskService
+from .access import evaluate_targets, load_scope_rules, parse_target
+
+router = APIRouter(prefix="/api/tasks", tags=["Target Scope"])
+
+
+class TargetImport(RequestBody):
+    targets: Annotated[list[str], Field(min_length=1, max_length=500)]
+    reason: Description = ""
+    source: Literal["manual", "agent", "auto"] = "manual"
+
+
+class ScopeCheck(RequestBody):
+    targets: Annotated[list[str], Field(min_length=1, max_length=500)]
+
+
+@router.post("/{task_id}/targets/import", dependencies=[Depends(require_json)])
+def import_targets(task_id: ResourceID, body: TargetImport, db: DB):
+    rows = []
+    with db.connect() as conn:
+        TaskService.read_task(conn, task_id)
+        store = ScopeStore(db, company=False)
+        for raw in body.targets:
+            try:
+                target = parse_target(raw)
+                kind = "domain" if target.kind == "domain" else target.kind
+                scope = ScopeWrite(kind=kind, value=target.value, reason=body.reason)
+            except (ValueError, ValidationError) as exc:
+                raise HTTPException(422, f"invalid target {raw!r}") from exc
+            rows.append(ScopeStore.present(store.save_in(conn, task_id, scope, source=body.source)))
+    return {"task_id": task_id, "count": len(rows), "targets": rows}
+
+
+@router.post("/{task_id}/scope/check", dependencies=[Depends(require_json)])
+def check_scope(task_id: ResourceID, body: ScopeCheck, db: DB):
+    try:
+        targets = [parse_target(raw) for raw in body.targets]
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    with db.connect() as conn:
+        TaskService.read_task(conn, task_id)
+        decisions = evaluate_targets(load_scope_rules(conn, task_id), targets)
+    return {"task_id": task_id, "allowed": all(d["allowed"] for d in decisions), "targets": decisions}

@@ -11,6 +11,7 @@ class Settings:
     database_dsn: str
     port: int
     log_level: str
+    log_format: str = "text"
 
     @classmethod
     def load(cls):
@@ -34,4 +35,7 @@ class Settings:
         level = os.environ.get("PENTORA_LOG_LEVEL", data.get("log_level", "INFO"))
         if level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
             raise ValueError("invalid log level")
-        return cls(dsn, int(port), level)
+        log_format = os.environ.get("PENTORA_LOG_FORMAT", data.get("log_format", "text"))
+        if log_format not in ("text", "json"):
+            raise ValueError("log_format must be text or json")
+        return cls(dsn, int(port), level, log_format)

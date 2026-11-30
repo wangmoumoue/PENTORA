@@ -34,3 +34,27 @@ TOOL_FOUNDATION_SCHEMA = (
     "CREATE INDEX idx_tool_usage_tool ON tool_usage (tool_key, ts DESC)",
     "CREATE INDEX idx_tool_usage_task ON tool_usage (task_id, id)",
 )
+
+# Separate output schemas and a category make collection adapters discoverable
+# and let the execution endpoint validate every normalized result.
+TOOL_USAGE_ALIGNMENT_SCHEMA = (
+    """
+    ALTER TABLE tool_usage
+        DROP CONSTRAINT IF EXISTS tool_usage_task_id_fkey,
+        DROP CONSTRAINT IF EXISTS tool_usage_exploration_id_fkey,
+        DROP CONSTRAINT IF EXISTS tool_usage_tool_key_fkey,
+        DROP CONSTRAINT IF EXISTS tool_usage_intent_id_fkey,
+        DROP CONSTRAINT IF EXISTS tool_usage_node_id_fkey
+    """,
+)
+
+
+TOOL_COLLECTION_SCHEMA = (
+    """
+    ALTER TABLE tools
+        ADD COLUMN output_schema JSONB NOT NULL DEFAULT '{}'
+            CHECK (jsonb_typeof(output_schema) = 'object'),
+        ADD COLUMN category TEXT NOT NULL DEFAULT 'offline'
+            CHECK (category IN ('offline', 'collection'))
+    """,
+)

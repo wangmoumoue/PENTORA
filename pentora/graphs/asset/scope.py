@@ -37,6 +37,8 @@ class ScopeStore:
                 row["kind"] = "domain"
         elif kind in ("ip", "cidr"):
             row["value"] = str(row["net"].network_address if kind == "ip" else row["net"])
+        elif kind == "url":
+            row["value"] = row["url"]
         return row
 
     @staticmethod
@@ -45,63 +47,69 @@ class ScopeStore:
         domain = body.value if kind == "domain" else None
         net = body.value if kind in ("ip", "cidr") else None
         value = body.value if kind in ("icp", "keyword") else None
-        return kind, domain, net, value
+        url = body.value if kind == "url" else None
+        return kind, domain, net, value, url
 
     def save(self, owner_id, body: ScopeWrite):
-        kind, domain, net, value = self.scope_values(body)
         try:
             with self.db.connect() as conn:
-                if self.company:
-                    if domain is not None:
-                        conflict = sql.SQL("company_id, domain")
-                    elif net is not None:
-                        conflict = sql.SQL("company_id, kind, net")
-                    else:
-                        conflict = sql.SQL("company_id, kind, value")
-                    row = conn.execute(
-                        sql.SQL("""
-                            INSERT INTO company_scope (company_id, kind, domain, net, value, raw, reason)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s)
-                            ON CONFLICT ({}) DO UPDATE SET reason = EXCLUDED.reason
-                            RETURNING *
-                        """).format(conflict),
-                        (owner_id, kind, domain, net, value, body.value, body.reason),
-                    ).fetchone()
-                else:
-                    row = conn.execute(
-                        """
-                        INSERT INTO task_scope (task_id, kind, domain, net, value, reason, source)
-                        VALUES (%s, %s, %s, %s, %s, %s, 'manual')
-                        ON CONFLICT (
-                            task_id, kind, COALESCE(domain, ''), COALESCE(net::text, ''),
-                            COALESCE(company_id, 0), COALESCE(value, '')
-                        ) DO UPDATE SET reason = EXCLUDED.reason
-                        RETURNING *
-                        """,
-                        (owner_id, "root_domain" if kind == "domain" else kind, domain, net, value, body.reason),
-                    ).fetchone()
-            return self.present(row)
+                return self.present(self.save_in(conn, owner_id, body))
         except errors.ForeignKeyViolation:
             return None
 
+    def save_in(self, conn, owner_id, body: ScopeWrite, *, source="manual"):
+        kind, domain, net, value, url = self.scope_values(body)
+        if self.company:
+            if domain is not None:
+                conflict = sql.SQL("company_id, domain")
+            elif net is not None:
+                conflict = sql.SQL("company_id, kind, net")
+            elif url is not None:
+                conflict = sql.SQL("company_id, url")
+            else:
+                conflict = sql.SQL("company_id, kind, value")
+            return conn.execute(
+                sql.SQL("""
+                    INSERT INTO company_scope (company_id, kind, domain, net, value, url, raw, reason)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT ({}) DO UPDATE SET reason = EXCLUDED.reason
+                    RETURNING *
+                """).format(conflict),
+                (owner_id, kind, domain, net, value, url, body.value, body.reason),
+            ).fetchone()
+        return conn.execute(
+            """
+            INSERT INTO task_scope (task_id, kind, domain, net, value, url, reason, source)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (
+                task_id, kind, COALESCE(domain, ''), COALESCE(net::text, ''),
+                COALESCE(company_id, 0), COALESCE(value, ''), COALESCE(url, '')
+            ) DO UPDATE SET reason = EXCLUDED.reason
+            RETURNING *
+            """,
+            (owner_id, "root_domain" if kind == "domain" else kind, domain, net, value, url, body.reason, source),
+        ).fetchone()
+
     def update(self, owner_id, scope_id, body: ScopeWrite):
-        kind, domain, net, value = self.scope_values(body)
+        kind, domain, net, value, url = self.scope_values(body)
         with self.db.connect() as conn:
             if self.company:
                 row = conn.execute(
                     """
                     UPDATE company_scope SET kind = %s, domain = %s, net = %s,
-                        value = %s, raw = %s, reason = %s
+                        value = %s, url = %s, raw = %s, reason = %s
                     WHERE company_id = %s AND id = %s RETURNING *
-                    """, (kind, domain, net, value, body.value, body.reason, owner_id, scope_id),
+                    """, (kind, domain, net, value, url, body.value, body.reason, owner_id, scope_id),
                 ).fetchone()
             else:
                 row = conn.execute(
                     """
                     UPDATE task_scope SET kind = %s, domain = %s, net = %s,
-                        value = %s, reason = %s, source = 'manual', company_id = NULL, expanded = false
+                        value = %s, url = %s, reason = %s, source = 'manual',
+                        company_id = NULL, expanded = false
                     WHERE task_id = %s AND id = %s RETURNING *
-                    """, ("root_domain" if kind == "domain" else kind, domain, net, value, body.reason, owner_id, scope_id),
+                    """, ("root_domain" if kind == "domain" else kind, domain, net, value,
+                          url, body.reason, owner_id, scope_id),
                 ).fetchone()
             return self.present(row) if row is not None else None
 

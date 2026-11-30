@@ -7,12 +7,21 @@ from pydantic import Field, model_validator
 from ..common import Description, Label, PositiveID, RequestBody
 
 STATES_BY_KIND = {
+    "begin": {"open"},
     "goal": {"open", "met", "abandoned"},
-    "fact": {"confirmed", "dismissed"},
+    "intent": {"open", "running", "paused", "done", "blocked", "exhausted", "stopped", "deleted"},
+    "fact": {"confirmed", "dismissed", "origin"},
     "finding": {"confirmed", "dismissed"},
     "hint": {"active", "consumed"},
+    "digest": {"active", "superseded"},
 }
-EdgeKind = Literal["derived_from", "proves", "covers"]
+EdgeKind = Literal["derived_from", "proves", "covers", "spawns", "yields"]
+IntentState = Literal["open", "running", "paused", "done", "blocked", "exhausted", "stopped", "deleted"]
+NodeState = Literal[
+    "open", "met", "abandoned", "running", "paused", "done", "blocked", "exhausted",
+    "stopped", "deleted", "confirmed", "dismissed", "origin", "active", "consumed",
+    "superseded",
+]
 
 
 class ExplorationStatus(RequestBody):
@@ -20,15 +29,19 @@ class ExplorationStatus(RequestBody):
 
 
 class NodeWrite(RequestBody):
-    kind: Literal["goal", "fact", "finding", "hint"]
-    state: Literal["open", "met", "abandoned", "confirmed", "dismissed", "active", "consumed"]
+    kind: Literal["begin", "goal", "intent", "fact", "finding", "hint", "digest"]
+    state: NodeState
     summary: Label
     detail: Description = ""
 
     priority: Annotated[int, Field(ge=-(2**31), le=2**31 - 1)] = 0
+    origin: Label | None = None
     owner: Label | None = None
     blocked_reason: Description | None = None
     delete_reason: Description | None = None
+    tool_key: Label | None = None
+    arguments: dict = Field(default_factory=dict)
+    anchor_asset_ids: Annotated[list[PositiveID], Field(max_length=100)] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_state(self):
@@ -59,3 +72,40 @@ class ActivityWrite(RequestBody):
     node_id: PositiveID | None = None
     summary: Label
     detail: Description = ""
+
+
+class IntentWrite(RequestBody):
+    summary: Label
+    detail: Description = ""
+    state: IntentState = "open"
+    origin: Label | None = None
+    priority: Annotated[int, Field(ge=-(2**31), le=2**31 - 1)] = 0
+    tool_key: Label | None = None
+    arguments: dict = Field(default_factory=dict)
+    goal_node_id: PositiveID | None = None
+    anchor_asset_ids: Annotated[list[PositiveID], Field(max_length=100)] = Field(default_factory=list)
+
+
+class IntentClaim(RequestBody):
+    owner: Label
+
+
+class IntentHeartbeat(RequestBody):
+    token: Label
+
+
+class IntentSettle(RequestBody):
+    token: Label
+    state: IntentState
+    reason: Description = ""
+
+
+class IntentUpdate(RequestBody):
+    state: IntentState | None = None
+    summary: Label | None = None
+    detail: Description | None = None
+    priority: Annotated[int, Field(ge=-(2**31), le=2**31 - 1)] | None = None
+    blocked_reason: Description | None = None
+    delete_reason: Description | None = None
+    tool_key: Label | None = None
+    arguments: dict | None = None

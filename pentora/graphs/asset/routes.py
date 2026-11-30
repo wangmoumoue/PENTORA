@@ -6,9 +6,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from psycopg import errors, sql
 
 from ...api import DB, MAX_ID, Cursor, PageSize, ResourceID, require_json
-from .asset_alignment import IDENTITIES, fallback_key
+from .asset_alignment import fallback_key
+from .attribution import resolve_asset_company
 from .models import AssetDelete, AssetLinkWrite, AssetType, AssetWrite, CompanyWrite, RelationWrite, ScopeWrite
 from .scope import ScopeStore
+from .store import AssetStore
 
 router = APIRouter(prefix="/api", tags=["Asset Graph"])
 JSON = [Depends(require_json)]
@@ -41,41 +43,15 @@ def list_assets(
 def register_asset(body: AssetWrite, db: DB):
     try:
         with db.connect() as conn:
-            columns = body.columns()
-            row = conn.execute(
-                sql.SQL("""
-                    INSERT INTO assets ({}) VALUES ({})
-                    RETURNING *
-                """).format(
-                    sql.SQL(", ").join(map(sql.Identifier, columns)),
-                    sql.SQL(", ").join(sql.Placeholder() for _ in columns),
-                ),
-                list(columns.values()),
-            ).fetchone()
-            conn.execute(
-                """
-                INSERT INTO asset_api_fields (asset_id, type, identifier, description, fallback_key)
-                VALUES (%s, %s, %s, %s, %s)
-                """, (row["id"], body.type, body.identifier, body.description, fallback_key(row)),
+            if body.company_id is not None:
+                company_id, company_source = body.company_id, "explicit"
+            else:
+                company_id, company_source = resolve_asset_company(conn, body)
+            asset = AssetStore.upsert(
+                conn, body, company_id=company_id, company_source=company_source,
             )
-            return {**row, "identifier": body.identifier, "description": body.description}
-    except errors.UniqueViolation as exc:
-        constraint = exc.diag.constraint_name
-        with db.connect() as conn:
-            if constraint == "asset_api_fallback_identity":
-                return require_row(conn.execute(
-                    """
-                    SELECT a.* FROM asset_api_records a JOIN asset_api_fields f ON f.asset_id = a.id
-                    WHERE f.type = %s AND f.identifier = %s AND f.fallback_key = ''
-                    """, (body.type, body.identifier),
-                ).fetchone())
-            if constraint in IDENTITIES:
-                predicate, fields = IDENTITIES[constraint]
-                return require_row(conn.execute(
-                    sql.SQL("SELECT * FROM asset_api_records WHERE ") + sql.SQL(predicate),
-                    tuple(getattr(body, field) for field in fields),
-                ).fetchone())
-        raise
+            AssetStore.ensure_root(conn, body, company_id, company_source)
+            return asset
     except errors.ForeignKeyViolation as exc:
         raise HTTPException(404, "company not found") from exc
 
@@ -116,9 +92,26 @@ def update_asset(asset_id: ResourceID, body: AssetWrite, db: DB):
     try:
         with db.connect() as conn:
             current = require_row(conn.execute(
-                "SELECT type FROM assets WHERE id = %s FOR UPDATE", (asset_id,),
+                """
+                SELECT type, company_id, company_source FROM assets
+                WHERE id = %s FOR UPDATE
+                """, (asset_id,),
             ).fetchone())
-            columns = body.columns(reset_details=current["type"] != body.type)
+            company_id, company_source = current["company_id"], current["company_source"]
+            if "company_id" in body.model_fields_set:
+                if body.company_id is not None:
+                    company_id, company_source = body.company_id, "explicit"
+                else:
+                    company_id, company_source = resolve_asset_company(conn, body)
+            elif current["company_source"] == "scope" or current["type"] != body.type:
+                resolved_id, resolved_source = resolve_asset_company(conn, body)
+                if resolved_id is not None:
+                    company_id, company_source = resolved_id, resolved_source
+            columns = body.columns(
+                reset_details=current["type"] != body.type,
+                company_id=company_id,
+                company_source=company_source,
+            )
             assignments = sql.SQL(", ").join(
                 sql.SQL("{} = %s").format(sql.Identifier(column)) for column in columns
             )
@@ -135,6 +128,7 @@ def update_asset(asset_id: ResourceID, body: AssetWrite, db: DB):
                     fallback_key = EXCLUDED.fallback_key
                 """, (asset_id, body.type, body.identifier, body.description, fallback_key(row)),
             )
+            AssetStore.ensure_root(conn, body, company_id, company_source)
             return {**row, "identifier": body.identifier, "description": body.description}
     except errors.UniqueViolation as exc:
         raise HTTPException(409, "asset identity already exists") from exc
@@ -273,7 +267,8 @@ def list_task_assets(task_id: ResourceID, db: DB, after_id: Cursor = 0, limit: P
         require_row(conn.execute("SELECT id FROM tasks WHERE id = %s", (task_id,)).fetchone())
         return conn.execute(
             """
-            SELECT a.*, l.source_summary, l.created_at AS linked_at
+            SELECT a.*, l.source_summary, l.source, l.source_node_id,
+                l.created_at AS linked_at, l.updated_at AS link_updated_at
             FROM task_asset_links l JOIN asset_api_records a ON a.id = l.asset_id
             WHERE l.task_id = %s AND l.asset_id > %s ORDER BY l.asset_id LIMIT %s
             """, (task_id, after_id, limit),
@@ -285,21 +280,21 @@ def link_asset(task_id: ResourceID, asset_id: ResourceID, body: AssetLinkWrite, 
     try:
         with db.connect() as conn:
             require_row(conn.execute("SELECT id FROM tasks WHERE id = %s", (task_id,)).fetchone())
-            require_row(conn.execute(
-                """
-                UPDATE assets SET task_ids = CASE WHEN %s = ANY(task_ids) THEN task_ids
-                    ELSE array_append(task_ids, %s) END
-                WHERE id = %s RETURNING id
-                """, (task_id, task_id, asset_id),
-            ).fetchone())
-            return conn.execute(
-                """
-                INSERT INTO task_asset_links (task_id, asset_id, source_summary, source)
-                VALUES (%s, %s, %s, 'manual')
-                ON CONFLICT (task_id, asset_id) DO UPDATE SET source_summary = EXCLUDED.source_summary, source = EXCLUDED.source
-                RETURNING *
-                """, (task_id, asset_id, body.source_summary),
-            ).fetchone()
+            require_row(conn.execute("SELECT id FROM assets WHERE id = %s", (asset_id,)).fetchone())
+            if body.source_node_id is not None:
+                require_row(conn.execute(
+                    """
+                    SELECT n.id FROM exploration_nodes n
+                    JOIN tasks t ON t.exploration_id = n.exploration_id
+                    WHERE n.id = %s AND t.id = %s
+                    """, (body.source_node_id, task_id),
+                ).fetchone())
+            return AssetStore.link_task(
+                conn, task_id, asset_id,
+                source="discovery" if body.source_node_id is not None else "manual",
+                summary=body.source_summary,
+                source_node_id=body.source_node_id,
+            )
     except errors.ForeignKeyViolation as exc:
         raise HTTPException(404, "task or asset not found") from exc
 

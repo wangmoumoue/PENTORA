@@ -1,6 +1,15 @@
 # PENTORA
 
-第一阶段实现 本地文档《执行顺序》和《项目定位》 中的项目基础与任务管理。当前服务维护人工登记的任务及其状态。授权范围以文本形式随任务保存，供人工查阅。`running` 表示任务已标记为启动。
+PENTORA 是基于 Python 的自主化渗透测试 Agent 系统，也是 ARTEX 的 Python 实现。项目以 ARTEX 源码为行为和数据模型基准，当前实现覆盖本地文档《执行顺序》和《项目定位》第一至第四阶段：任务与环境配置、Asset Graph、Exploration Graph，以及受范围约束的信息收集与统一工具基础。任务授权范围既保留文本说明，也以结构化范围规则保存；`running` 表示任务已标记为启动。
+
+## ARTEX 参考源码
+
+- 上游仓库：<https://github.com/BaaRai/ARTEX>
+- 本地对照源码（WSL）：`/tmp/artex-ref`
+- 本地对照源码（Windows 访问）：`\\wsl.localhost\Ubuntu-24.04\tmp\artex-ref`
+- 基线提交：`16d3a3f59d3912e49e3f1a08498ea0c6895d5e03`
+
+该目录仅用于开发期对照，不复制进仓库，也不作为运行时依赖。
 
 ## 启动
 
@@ -21,7 +30,7 @@ python3 -m venv .venv
 docker.exe compose --env-file "$(wslpath -w "$PWD/.env")" -f "$(wslpath -w "$PWD/compose.yaml")" up -d --wait
 ```
 
-Compose 使用 PostgreSQL 16，数据库端口绑定到 `127.0.0.1:5432`，数据保存在 `pentora_postgres_data` 卷中。FastAPI 启动时会执行版本化迁移。默认读取当前目录的 `config.json`，`PENTORA_CONFIG` 可指定其他文件。`PENTORA_PG_DSN`、`PENTORA_PORT`、`PENTORA_LOG_LEVEL` 分别覆盖文件中的设置。
+Compose 使用 PostgreSQL 16，数据库端口绑定到 `127.0.0.1:5432`，数据保存在 `pentora_postgres_data` 卷中。FastAPI 启动时会执行版本化迁移。默认读取当前目录的 `config.json`，`PENTORA_CONFIG` 可指定其他文件。`PENTORA_PG_DSN`、`PENTORA_PORT`、`PENTORA_LOG_LEVEL`、`PENTORA_LOG_FORMAT` 分别覆盖文件中的设置。`PENTORA_LOG_FORMAT=json` 时应用日志以单行 JSON 输出。
 
 默认监听 `127.0.0.1:8787`。打开 [Swagger UI](http://127.0.0.1:8787/docs) 可创建任务并尝试生命周期操作。
 
@@ -30,13 +39,17 @@ Compose 使用 PostgreSQL 16，数据库端口绑定到 `127.0.0.1:5432`，数�
 | 请求 | 行为 |
 | --- | --- |
 | `GET /health` | 检查服务是否已启动 |
-| `POST /api/tasks` | 登记任务。必填 `name`、`goal`、`scope`，可选 `description` |
+| `POST /api/tasks` | 登记任务。必填 `goal`、`scope`，可选 `name`、`description`、环境、分类、公司、超时、覆盖率和目标审批选项 |
 | `GET /api/tasks` | 查看任务列表 |
-| `GET /api/tasks/{id}` | 查看任务详情 |
+| `GET`、`PATCH`、`DELETE /api/tasks/{id}` | 查看、修改或删除任务；删除同时清理探索记录 |
 | `POST /api/tasks/{id}/control` | 提交 JSON，例如 `{"action":"start"}` |
 | `GET /api/tasks/{id}/activity` | 查看任务状态变更记录 |
+| `GET`、`PUT /api/tasks/{id}/environment` | 查看或替换任务环境标识和配置 |
+| `GET /api/tasks/{id}/context` | 一次查看任务、环境、范围、约束、探索和资产统计 |
+| `GET`、`POST /api/task-categories` | 查看或创建任务分类 |
+| `PUT`、`DELETE /api/task-categories/{id}` | 修改或删除任务分类 |
 
-创建后状态为 `created`。`start` 将任务转为 `running`，`pause` 将运行中的任务转为 `paused`，`resume` 将暂停任务恢复为 `running`。`stop` 可从以上三种状态进入终态 `stopped`。不允许的状态转换返回 HTTP 409，未知任务返回 HTTP 404。
+创建后状态为 `created`。`start` 将任务转为 `running`，`pause` 将运行中的任务转为 `paused`，`resume` 将暂停任务恢复为 `running`。`stop` 可从以上三种状态进入终态 `stopped`；数据库也允许 ARTEX 的 `done`、`failed`、`timeout`。不允许的状态转换返回 HTTP 409，未知任务返回 HTTP 404。
 
 列表和活动接口支持 `after_id` 和 `limit`，按 ID 升序返回。用当前页最后一条的 ID 读取下一页。任务状态和活动记录在同一数据库事务中提交，服务重启后可继续查询。应用日志记录任务 ID、动作和结果状态。
 
@@ -163,7 +176,7 @@ Compose 使用 PostgreSQL 16，数据库端口绑定到 `127.0.0.1:5432`，数�
 
 ## 第一阶段任务表补充
 
-迁移 11 参照 ARTEX 增加人工任务的生命周期和目录字段，并建立 `task_archives`、`task_templates`、`task_relations`。已有任务的首次启动、当前暂停和停止时间从任务活动记录回填。任务关系用于人工引用，支持双向任务外键并限制自引用。归档表记录归档元数据，模板表保存人工任务的说明和目标；模板的 `intercept_rules` 是固定为空数组的兼容列。探索图仍通过 `explorations.task_id` 建立一对一关联。
+迁移 11 参照 ARTEX 增加人工任务的生命周期和目录字段，并建立 `task_archives`、`task_templates`、`task_relations`。已有任务的首次启动、当前暂停和停止时间从任务活动记录回填。任务关系用于人工引用，支持双向任务外键并限制自引用。归档表记录归档元数据，模板表保存人工任务的说明和目标。迁移 19 起，探索图改为 ARTEX 的方向：`tasks.exploration_id` 唯一指向 `explorations`，`explorations` 不再保存 `task_id`；新任务同时创建一条 `state=origin` 的事实节点作为探索根。
 
 详细定义见 `pentora/tasks/schema.py`。
 
@@ -175,8 +188,8 @@ Compose 使用 PostgreSQL 16，数据库端口绑定到 `127.0.0.1:5432`，数�
 | --- | --- |
 | `GET /api/tools` | 查看内置工具、启用状态和参数 JSON Schema。 |
 | `PUT /api/tools/{tool_key}/status` | 设置内置工具的启用状态。请求体包含布尔字段 `enabled`。 |
-| `POST /api/tasks/{task_id}/tools/{tool_key}/run` | 运行本地离线工具。对 `sha256_text` 传入 `{"arguments":{"text":"hello"}}` 可获得摘要、字节数和调用记录 ID。 |
-| `GET /api/tasks/{task_id}/tool-usage` | 分页查看成功调用。 |
+| `POST /api/tasks/{task_id}/tools/{tool_key}/run` | 运行工具。对 `sha256_text` 传入 `{"arguments":{"text":"hello"}}` 可获得摘要、字节数和调用记录 ID；采集工具可额外传入 `node_id`、`intent_id` 和 `complete_intent`。 |
+| `GET /api/tasks/{task_id}/tool-usage` | 分页查看调用记录，包括成功、失败和越界拒绝。 |
 | `POST /api/tasks/{task_id}/evidence` | 登记已有流量的证据元数据。URL 作为记录保存，请求头与响应头应填写脱敏文本。 |
 | `GET /api/tasks/{task_id}/evidence` | 查看任务证据列表。 |
 | `GET /api/tasks/{task_id}/evidence/{snapshot_id}` | 查看本任务的一条证据详情。 |
@@ -190,4 +203,83 @@ Compose 使用 PostgreSQL 16，数据库端口绑定到 `127.0.0.1:5432`，数�
 - `GET /api/tasks/{task_id}/assets/{asset_id}/approvals` 查询该任务和资产的人工审批历史。
 - `POST /api/tasks/{task_id}/assets/{asset_id}/approvals` 追加人工决策。请求填写 `decision`（`approved` 或 `rejected`）和 `reason`，资产须已关联到任务。解除关联后仍可查询已有审批。
 - 迁移 14 建立 `task_target_approvals`。这张 PENTORA 扩展表以任务和资产外键记录审批对象。
-- `GET /api/tasks/{task_id}/assets/{asset_id}/scope-review` 将已关联资产的域名与 IP 和人工登记的任务范围对照，并返回各标识匹配的范围条目 ID。只有每个已登记标识都匹配时才返回 `matches_declared_scope: true`。该结果供人工审核使用。
+- `GET /api/tasks/{task_id}/assets/{asset_id}/scope-review` 将已关联资产的域名、IP、CIDR 或 URL 与任务范围对照，并返回各标识匹配的范围条目 ID。只有每个已登记标识都匹配时才返回 `matches_declared_scope: true`。该结果供人工审核使用。
+
+## 第一至四阶段补充
+
+迁移 15–18 分别补充任务环境、CIDR/URL 资产与 URL 范围、Intent 与执行/证据关联、工具输出 Schema；迁移 19–23 进一步按 ARTEX 对齐任务/探索关系、节点类型与租约、任务模板和索引。迁移保留既有 PENTORA 扩展。
+
+### 一、任务环境、上下文与结构化日志
+
+- 迁移 15 创建 `task_environments`，每个任务一条记录：`environment` 是环境标识，`config` 是该任务独立的 JSON 配置。新任务自动获得 `lab`/`{}`，已有任务在迁移时回填。
+- `POST /api/tasks` 可传入 `environment` 和 `environment_config`。任务详情、列表和环境接口都会返回这两个字段。
+- `GET`、`PUT /api/tasks/{task_id}/environment` 查询或替换环境标识与配置。
+- `GET /api/tasks/{task_id}/context` 一次返回任务、环境、结构化任务范围、任务所属公司的范围、探索约束、探索状态和任务资产统计，避免分别读取范围与约束接口。
+- 任务生命周期日志改为通过 `extra` 携带 `task_id`、`action`、`status` 等字段。默认文本格式会在消息后附加 `task_id=... action=... status=...` 等 `key=value` 字段；设置 `PENTORA_LOG_FORMAT=json` 后，`pentora.logging.JsonFormatter` 输出包含这些字段的 JSON 行。
+
+### 二、自动化测试
+
+首次运行测试需要安装开发依赖，并提供一个可创建数据库的 PostgreSQL 账号：
+
+```bash
+.venv/bin/python -m pip install -r requirements-dev.txt
+PENTORA_TEST_PG_DSN='postgresql://user:password@127.0.0.1:5432/postgres' \
+  .venv/bin/python -m pytest -q
+```
+
+测试会话会用该 DSN 创建 `pentora_test_<随机值>` 数据库，启动 FastAPI 生命周期并执行全部迁移，结束后终止连接并删除测试库。`PENTORA_TEST_PG_DSN` 未设置时回退到 `config.json` 或 `PENTORA_PG_DSN`。测试覆盖任务环境与生命周期、任务选项/分类/补丁/删除、CIDR/URL 资产、根域名与 /24、/48 网段、公司范围归属、发现节点来源、Intent 血缘与 claim 租约、证据引用、目标导入与越界拒绝、DNS/HTTP/靶场清单写回。
+
+### 三、Asset Graph 扩展
+
+- 迁移 16 将 `cidr` 和 `url` 加入资产类型。CIDR 以 `c_segment` 去重，URL 以规范化后的 `url` 去重。URL 会统一协议和主机大小写，移除片段和默认端口，并拒绝带凭据的 URL。
+- 资产创建时可省略 `company_id`。服务端按公司范围自动归属：域名匹配最长的公司域名规则，IP/CIDR 匹配最具体且包含该地址的公司网络规则，URL 使用其主机。多个公司在同一精度争用时视为歧义，不做自动归属。若任务本身已归属某个公司且未匹配到更具体的公司范围，则使用任务公司作为归属。自动归属写入 `company_source = 'scope'`；显式传入 `company_id` 仍为 `explicit`。
+- 任务资产关联的 `PUT` 请求新增可选 `source_node_id`。该节点必须属于同一任务，关联来源记为 `discovery`，并在任务资产列表中返回 `source` 与 `source_node_id`。原有 `source_summary` 仍用于人工说明。
+- 公司范围和任务范围新增 `url` 规则类型，任务范围支持 URL 前缀匹配。
+
+### 四、Exploration Graph 扩展
+
+- Intent 成为 `exploration_nodes` 的一等类型，状态为 `open`、`running`、`paused`、`done`、`blocked`、`exhausted`、`stopped`、`deleted`。节点关系新增 `spawns`（目标派生意图）和 `yields`（意图产出事实/发现）。
+- `POST`、`GET /api/tasks/{task_id}/exploration/intents` 创建和查询 Intent；可带 `goal_node_id` 自动建立 `spawns` 边，并可附带资产锚点。`PUT /intents/{node_id}` 更新状态、优先级和说明。
+- `tool_usage` 新增 `node_id`、`intent_id`、`status`、`result`、`error`、`duration_ms`、`started_at`、`finished_at`。工具执行结果因此与具体节点/Intent 结构化关联，原始归一化结果保存在 `result` 中。
+- 迁移 17 创建 `exploration_evidence_refs`，把任务证据快照关联到探索节点。`PUT`、`DELETE /nodes/{node_id}/evidence/{snapshot_id}` 添加或移除引用，数据库触发器保证节点与证据属于同一任务。
+- `GET /api/tasks/{task_id}/exploration/graph` 一次返回 `exploration`、`nodes`、`edges`、`anchors`、`evidence` 和 `results`。`GET /exploration/results` 可按 `node_id` 或 `intent_id` 分页查询执行结果。
+
+### 五、信息收集与工具体系
+
+- 迁移 18 为 `tools` 增加 `output_schema` 和 `category`。每个内置工具同时声明输入模型和独立输出模型，执行入口会用输出模型校验归一化结果；不匹配时记录失败调用并返回 502。
+- `POST /api/tasks/{task_id}/targets/import` 批量导入授权目标。支持域名、IP、CIDR 和 URL，自动识别类型并写入结构化任务范围，可标记来源为 `manual`、`agent` 或 `auto`。`POST /api/tasks/{task_id}/scope/check` 对任意目标返回允许状态和命中的范围条目 ID。
+- 新增采集适配器：`dns_lookup` 使用本地解析器；`http_probe` 只执行 GET/HEAD，不跟随重定向，返回状态码、标题、服务端和长度摘要；`lab_inventory` 将本地靶场资产清单归一化为资产写入。三者都声明可校验的目标集合。
+- 工具执行在调用适配器前加载任务范围和公司范围，逐个目标判断。任一目标越界时整次调用被拒绝并返回 403，同时写入 `tool_usage.status = 'rejected'` 的审计记录，适配器不会被执行。
+- 采集成功后，`pentora/tools/pipeline.py` 在同一事务中把结果写入双图：资产去重/补全并关联任务（来源节点为本次事实）、建立 `resolves_to`/`hosted_on`/`in_network` 等关系、创建 `fact` 节点并锚定资产、写入 `activity` 活动，原始结果通过 `tool_usage.result` 和事实载荷中的 `tool_usage_id` 关联。传入 `intent_id` 时自动建立 `intent --yields--> fact`，`complete_intent` 为真时把 Intent 置为 `done`。
+## 与 ARTEX 源码对齐（迁移 19–23）
+
+本次以 ARTEX `db/schema.sql`、`db/tasks.go`、`db/assets.go`、`db/exploration.go` 为基准，补齐了第一至四阶段的核心字段和逻辑。
+
+### 任务与探索关系
+
+- `tasks.exploration_id` 唯一且非空，`explorations` 删除 `task_id`；创建任务时先创建探索记录和 `state=origin` 的根事实，再写入任务，三者处于同一事务。根事实的摘要、描述和目标与 ARTEX 的 origin fact 一致。
+- 任务补充 `queued`、`queued_at`、`queue_mode`、`plan_heartbeat_seconds`、`plan_quiet_mode`、`target_gate`、`llm_chain_revision`、`llm_rotate`、`end_reason`、`exploration_id` 等 ARTEX 字段；`paused` 从生成列改为可写布尔列，`status` 允许 `done`、`failed`、`timeout`（并保留 PENTORA 原有的 `stopped`）。
+- `POST /api/tasks` 支持 `category_id`、`company_id`、`timeout_seconds`、`plan_heartbeat_seconds`、`plan_quiet_mode`、`coverage_enabled`、`target_gate`、`parent_ref`；`PATCH /api/tasks/{id}` 支持改名、分类、置顶、静默规划和目标审批开关；`DELETE /api/tasks/{id}` 删除任务及其探索记录。
+- 新增任务分类 CRUD：`GET`、`POST /api/task-categories`，`PUT`、`DELETE /api/task-categories/{id}`。
+- 任务首次启动时写入 `first_run_at` 和基于 `timeout_seconds` 的 `deadline_at`；暂停后恢复会把暂停时长补回截止时间。
+
+### 探索节点与 Intent
+
+- 节点类型补齐 `begin`、`digest`，状态补齐 `paused`、`superseded` 等 ARTEX 取值；`payload`/`state` 使用数据库默认值，`origin` 改为可空。
+- 原先只读的 `cold_since_round`、`last_heartbeat_at`、`unclaim_token` 改为真实可写列，支撑 Intent claim 租约。
+- 新增 `POST /intents/{id}/claim`、`/heartbeat`、`/settle`：claim 写入 owner、token 和心跳；settle 只接受终态并清理租约；过期 token 返回 409。
+- 创建任意节点可带 `anchor_asset_ids`，服务端校验资产存在并写入锚点；创建 Intent 可带 `origin`，默认 `planner`。
+
+### 资产归属与补充
+
+- IP 资产自动计算 `/24`（IPv4）或 `/48`（IPv6）的 `c_segment`。
+- 子域名通过 `publicsuffix2` 计算可注册根域（`.test` 等未收录 TLD 回退到最后两级），并自动创建根域资产；采集流水线会把根域一并关联到任务。
+- 公司归属在域名、IP/CIDR 之后增加 ICP 精确匹配。
+- URL 规范化与 ARTEX 一致：小写 scheme/host、去掉用户信息和片段、去掉根路径末尾 `/`；重复采集时合并 `bound_domains`、`technologies`、`record_value` 和 `extra`，而不是覆盖。
+- 补齐任务资产关联、任务范围、公司范围、任务状态、节点、边、活动等 ARTEX 索引。
+
+### 工具与审计
+
+- `tool_usage` 去掉指向任务、探索、工具、节点的外键，保留 ARTEX “调用统计不随对象删除而消失”的行为；节点/Intent 仍由触发器校验属于同一探索。
+- PENTORA 保留的扩展字段：`tasks.scope` 文本、`assets` 的 `cidr`/`url` 类型、公司/任务范围的 `url` 规则、`tools.output_schema`/`category`、`tool_usage` 结果列、任务证据与审核表。
+- 第一至四阶段没有 agent 提示词或 prompt 模板，因此本次没有需要翻译的英文提示词；后续实现 Goals/Planner/Worker 时再按中文提示词接入。

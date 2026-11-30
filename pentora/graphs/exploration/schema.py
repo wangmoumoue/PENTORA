@@ -158,3 +158,115 @@ EXPLORATION_COMPATIBILITY_COLUMNS = (
         ADD COLUMN unclaim_token TEXT GENERATED ALWAYS AS (NULL::TEXT) STORED
     """,
 )
+
+# Intents as first-class exploration nodes, execution-result links and evidence
+# references. Intent lineage uses goal --spawns--> intent and intent --yields--> fact.
+EXPLORATION_INTENT_SCHEMA = (
+    """
+    ALTER TABLE exploration_nodes DROP CONSTRAINT exploration_nodes_check
+    """,
+    """
+    ALTER TABLE exploration_nodes ADD CONSTRAINT exploration_nodes_check CHECK (
+        (kind = 'goal' AND state IN ('open', 'met', 'abandoned'))
+        OR (kind = 'intent' AND state IN (
+            'open', 'running', 'paused', 'done', 'blocked', 'exhausted', 'stopped', 'deleted'
+        ))
+        OR (kind IN ('fact', 'finding') AND state IN ('confirmed', 'dismissed', 'origin'))
+        OR (kind = 'hint' AND state IN ('active', 'consumed'))
+    )
+    """,
+    """
+    CREATE INDEX exploration_nodes_intent_frontier ON exploration_nodes (exploration_id, priority DESC)
+    WHERE kind = 'intent' AND state = 'open'
+    """,
+    """
+    CREATE INDEX exploration_nodes_intent_state ON exploration_nodes (exploration_id, state, id)
+    WHERE kind = 'intent'
+    """,
+    """
+    ALTER TABLE exploration_edges DROP CONSTRAINT exploration_edges_rel_check
+    """,
+    """
+    ALTER TABLE exploration_edges ADD CONSTRAINT exploration_edges_rel_check
+    CHECK (rel IN ('derived_from', 'proves', 'covers', 'spawns', 'yields'))
+    """,
+    """
+    ALTER TABLE tool_usage DROP CONSTRAINT tool_usage_intent_id_check
+    """,
+    """
+    ALTER TABLE tool_usage
+        ADD COLUMN node_id BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+        ADD COLUMN status TEXT NOT NULL DEFAULT 'success' CHECK (status IN ('success', 'error', 'rejected')),
+        ADD COLUMN result JSONB CHECK (result IS NULL OR jsonb_typeof(result) = 'object'),
+        ADD COLUMN error TEXT,
+        ADD COLUMN duration_ms INTEGER CHECK (duration_ms >= 0),
+        ADD COLUMN started_at TIMESTAMPTZ,
+        ADD COLUMN finished_at TIMESTAMPTZ,
+        ADD CONSTRAINT tool_usage_intent_id_fkey
+            FOREIGN KEY (intent_id) REFERENCES exploration_nodes(id) ON DELETE SET NULL
+    """,
+    """
+    CREATE INDEX tool_usage_node ON tool_usage (node_id, id) WHERE node_id IS NOT NULL
+    """,
+    """
+    CREATE INDEX tool_usage_intent ON tool_usage (intent_id, id) WHERE intent_id IS NOT NULL
+    """,
+    """
+    CREATE FUNCTION validate_tool_usage_nodes() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.node_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM exploration_nodes
+            WHERE id = NEW.node_id AND exploration_id = NEW.exploration_id
+        ) THEN
+            RAISE EXCEPTION 'tool usage node must belong to the same exploration'
+                USING ERRCODE = 'foreign_key_violation';
+        END IF;
+        IF NEW.intent_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM exploration_nodes
+            WHERE id = NEW.intent_id AND exploration_id = NEW.exploration_id AND kind = 'intent'
+        ) THEN
+            RAISE EXCEPTION 'tool usage intent must be an intent in the same exploration'
+                USING ERRCODE = 'foreign_key_violation';
+        END IF;
+        RETURN NEW;
+    END;
+    $$
+    """,
+    """
+    CREATE TRIGGER tool_usage_same_exploration
+    BEFORE INSERT OR UPDATE OF node_id, intent_id, exploration_id ON tool_usage
+    FOR EACH ROW EXECUTE FUNCTION validate_tool_usage_nodes()
+    """,
+    """
+    CREATE TABLE exploration_evidence_refs (
+        node_id BIGINT NOT NULL REFERENCES exploration_nodes(id) ON DELETE CASCADE,
+        task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        snapshot_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (node_id, snapshot_id),
+        FOREIGN KEY (task_id, snapshot_id)
+            REFERENCES task_evidence_snapshots(task_id, snapshot_id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX exploration_evidence_refs_task ON exploration_evidence_refs (task_id, snapshot_id)",
+    """
+    CREATE FUNCTION validate_node_evidence_task() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1 FROM exploration_nodes n
+            JOIN explorations e ON e.id = n.exploration_id
+            WHERE n.id = NEW.node_id AND e.task_id = NEW.task_id
+        ) THEN
+            RAISE EXCEPTION 'evidence node must belong to the evidence task'
+                USING ERRCODE = 'foreign_key_violation';
+        END IF;
+        RETURN NEW;
+    END;
+    $$
+    """,
+    """
+    CREATE TRIGGER exploration_evidence_same_task
+    BEFORE INSERT OR UPDATE ON exploration_evidence_refs
+    FOR EACH ROW EXECUTE FUNCTION validate_node_evidence_task()
+    """,
+)

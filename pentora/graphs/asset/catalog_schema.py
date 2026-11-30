@@ -119,3 +119,66 @@ CATALOG_SCHEMA = (
     )
     """,
 )
+
+# CIDR and URL as first-class asset identities, plus URL scope rules. CIDR was
+# previously only a scope value and URLs were only service/endpoint attributes.
+ASSET_TYPE_SCHEMA = (
+    """
+    ALTER TABLE assets DROP CONSTRAINT assets_type_check
+    """,
+    """
+    ALTER TABLE assets ADD CONSTRAINT assets_type_check CHECK (
+        type IN ('root_domain', 'subdomain', 'ip', 'cidr', 'app', 'service', 'endpoint', 'url')
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX uq_av2_cidr ON assets (c_segment)
+    WHERE type = 'cidr' AND c_segment IS NOT NULL
+    """,
+    """
+    CREATE UNIQUE INDEX uq_av2_url ON assets (url) WHERE type = 'url'
+    """,
+    """
+    ALTER TABLE company_scope ADD COLUMN url TEXT
+    """,
+    """
+    ALTER TABLE company_scope DROP CONSTRAINT company_scope_kind_check
+    """,
+    """
+    ALTER TABLE company_scope ADD CONSTRAINT company_scope_kind_check
+    CHECK (kind IN ('domain', 'ip', 'cidr', 'icp', 'keyword', 'url'))
+    """,
+    """
+    ALTER TABLE company_scope DROP CONSTRAINT company_scope_check
+    """,
+    """
+    ALTER TABLE company_scope ADD CONSTRAINT company_scope_check CHECK (
+        (kind = 'domain' AND domain IS NOT NULL AND net IS NULL AND value IS NULL AND url IS NULL)
+        OR (kind IN ('ip', 'cidr') AND net IS NOT NULL AND domain IS NULL AND value IS NULL AND url IS NULL)
+        OR (kind IN ('icp', 'keyword') AND value IS NOT NULL AND domain IS NULL AND net IS NULL AND url IS NULL)
+        OR (kind = 'url' AND url IS NOT NULL AND domain IS NULL AND net IS NULL AND value IS NULL)
+    )
+    """,
+    """
+    ALTER TABLE company_scope ADD CONSTRAINT company_scope_company_id_url_key UNIQUE (company_id, url)
+    """,
+    """
+    ALTER TABLE task_scope ADD COLUMN url TEXT
+    """,
+    """
+    ALTER TABLE task_scope DROP CONSTRAINT task_scope_kind_check
+    """,
+    """
+    ALTER TABLE task_scope ADD CONSTRAINT task_scope_kind_check
+    CHECK (kind IN ('company', 'root_domain', 'subdomain', 'ip', 'cidr', 'url', 'icp', 'keyword'))
+    """,
+    """
+    DROP INDEX task_scope_identity
+    """,
+    """
+    CREATE UNIQUE INDEX task_scope_identity ON task_scope (
+        task_id, kind, COALESCE(domain, ''), COALESCE(net::text, ''),
+        COALESCE(company_id, 0), COALESCE(value, ''), COALESCE(url, '')
+    )
+    """,
+)
