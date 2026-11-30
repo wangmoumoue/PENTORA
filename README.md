@@ -1,6 +1,6 @@
 # PENTORA
 
-PENTORA 是基于 Python 的自主化渗透测试 Agent 系统，也是 ARTEX 的 Python 实现。项目以 ARTEX 源码为行为和数据模型基准，当前实现覆盖本地文档《执行顺序》和《项目定位》第一至第九阶段：任务与环境配置、Asset Graph、Exploration Graph、信息收集与统一工具、执行安全控制、Agent Engine、Goals/Planner/Worker/Main Agent、安全检测与受控验证，以及 Agent 协作增强和结果交付。任务授权范围既保留文本说明，也以结构化范围规则保存；`running` 表示任务已标记为启动。
+PENTORA 是基于 Python 的自主化渗透测试 Agent 系统，也是 ARTEX 的 Python 实现。项目以 ARTEX 源码为行为和数据模型基准，当前实现覆盖本地文档《执行顺序》和《项目定位》第一至第十阶段：任务与环境配置、Asset Graph、Exploration Graph、信息收集与统一工具、执行安全控制、Agent Engine、Goals/Planner/Worker/Main Agent、安全检测与受控验证、Agent 协作增强和结果交付，以及 Web 操作界面与本地部署。任务授权范围既保留文本说明，也以结构化范围规则保存；`running` 表示任务已标记为启动。
 
 ## ARTEX 参考源码
 
@@ -227,7 +227,7 @@ PENTORA_TEST_PG_DSN='postgresql://user:password@127.0.0.1:5432/postgres' \
   .venv/bin/python -m pytest -q
 ```
 
-测试会话会用该 DSN 创建 `pentora_test_<随机值>` 数据库，启动 FastAPI 生命周期并执行全部迁移，结束后终止连接并删除测试库。`PENTORA_TEST_PG_DSN` 未设置时回退到 `config.json` 或 `PENTORA_PG_DSN`。测试覆盖任务环境与生命周期、任务选项/分类/补丁/删除、CIDR/URL 资产、根域名与 /24、/48 网段、公司范围归属、发现节点来源、Intent 血缘与 claim 租约、证据引用、目标导入与越界拒绝、DNS/HTTP/靶场清单写回、Planner/Worker/Engine 规划执行、Intent 依赖、工具限流与 target_gate、Engine 事件/运行记录、Goals/Planner/Worker/Main Agent 的 LLM 路径和 fallback、安全响应头/目录列表检查、候选 Finding、证据绑定、受控验证和复测，以及 Skills、Side Question、报告、归档、通知、LLM Recorder、资产补充和 MCP 注册。
+测试会话会用该 DSN 创建 `pentora_test_<随机值>` 数据库，启动 FastAPI 生命周期并执行全部迁移，结束后终止连接并删除测试库。`PENTORA_TEST_PG_DSN` 未设置时回退到 `config.json` 或 `PENTORA_PG_DSN`。测试覆盖任务环境与生命周期、任务选项/分类/补丁/删除、CIDR/URL 资产、根域名与 /24、/48 网段、公司范围归属、发现节点来源、Intent 血缘与 claim 租约、证据引用、目标导入与越界拒绝、DNS/HTTP/靶场清单写回、Planner/Worker/Engine 规划执行、Intent 依赖、工具限流与 target_gate、Engine 事件/运行记录、Goals/Planner/Worker/Main Agent 的 LLM 路径和 fallback、安全响应头/目录列表检查、候选 Finding、证据绑定、受控验证和复测、Skills/Side Question/报告/归档/通知/LLM Recorder/资产补充/MCP 注册，以及 Vue 2 构建资源、前端深链接和平台聚合接口。
 
 ### 三、Asset Graph 扩展
 
@@ -506,3 +506,91 @@ LLM Recorder 记录 main_agent 调用
 ```
 
 迁移 29 建立 `llm_calls`、`skills`、`skill_usage`、`side_questions`、`asset_enrichment_jobs`、`task_reports`、`task_archive_snapshots`、`notifications`、`mcp_servers` 和 `mcp_tools_cache`。
+## 阶段 10：Web 操作界面与本地部署
+
+### 启动
+
+```bash
+cd /home/wang/code/PENTORA
+./scripts/dev-up.sh
+```
+
+脚本会：
+
+1. 从 `config.example.json` 创建 `config.json`（如果不存在）；
+2. 启动 Docker PostgreSQL；
+3. 创建/复用 `.venv`；
+4. 安装运行依赖；
+5. 启动 PENTORA。
+
+访问：
+
+```text
+UI:  http://127.0.0.1:8787/ui/
+API: http://127.0.0.1:8787/docs
+```
+
+停止数据库：
+
+```bash
+./scripts/dev-down.sh
+```
+
+运行测试：
+
+```bash
+./scripts/test.sh
+```
+
+### Web UI
+
+前端位于项目根目录 `frontend/`，使用 **Vue 2.7 + Vite**，源码按 `src/components`、`src/views`、`src/api.js` 拆分。构建产物 `frontend/dist/` 由 FastAPI 在 `/ui/` 提供。
+
+前端开发：
+
+```bash
+cd frontend
+pnpm install
+pnpm dev       # http://127.0.0.1:5173，/api 代理到 8787
+pnpm build     # 更新 frontend/dist
+```
+
+`frontend/dist` 是后端部署所需的构建产物；修改 Vue 源码后必须重新构建。
+
+- 任务列表、新建任务、启动/暂停/恢复/停止/删除；
+- 任务概览、Agent 状态、事件时间线和运行记录；
+- 授权范围查看和目标导入；
+- Asset Graph 关系图与资产列表；
+- Exploration Graph 节点/边可视化；
+- 工具目录启用/停用与调用审计；
+- Finding 列表、确认/误报/不确定验证、证据绑定和复测；
+- Markdown 报告生成、查看和下载；
+- 归档生成、快照查看和通知；
+- 系统信息、Skills 和 MCP 注册；
+- LLM 调用记录。
+
+### 平台聚合接口
+
+为减少前端多次请求，新增：
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/system` | 版本、迁移、任务/资产/发现/工具计数、LLM 状态 |
+| `GET /api/tasks/{id}/dashboard` | 任务、环境、范围、约束、计数、事件、运行和通知 |
+| `GET /api/tasks/{id}/asset-graph` | 当前任务资产和资产关系 |
+| `GET /api/tasks/{id}/timeline` | 活动和 Agent 事件合并时间线 |
+| `GET /api/asset-relations` | 全局资产关系分页查询 |
+
+### 验收路径
+
+1. 打开 `/ui/`；
+2. 新建任务并填写目标、授权说明和 lab 环境；
+3. 启动任务；
+4. 在概览中运行 Goals、Plan、Round 或 Run；
+5. 在资产和探索图查看关系；
+6. 在工具与审计中查看调用；
+7. 在发现项中验证或复测；
+8. 生成并下载 Markdown 报告；
+9. 生成归档并查看快照。
+
+前端是独立的 Vue 2 项目：开发时运行 `pnpm dev`，由 Vite 代理 `/api`；发布时运行 `pnpm build`，FastAPI 直接服务 `frontend/dist`。后端聚合接口不依赖前端框架。

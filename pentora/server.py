@@ -2,10 +2,12 @@
 
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import psycopg
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
 
@@ -27,6 +29,7 @@ from .tasks.categories import router as task_category_router
 from .tasks.routes import router as task_router
 from .tools.catalog import seed_catalog
 from .tools.routes import router as offline_tools_router
+from .web.routes import router as platform_router
 
 logger = logging.getLogger(__name__)
 
@@ -81,4 +84,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(target_scope_router)
     app.include_router(agent_router)
     app.include_router(collaboration_router)
+    app.include_router(platform_router)
+
+    web_dir = Path(__file__).parent.parent / "frontend" / "dist"
+    app.mount("/ui", StaticFiles(directory=web_dir, html=True), name="ui")
+
+    @app.get("/", include_in_schema=False)
+    def index():
+        return RedirectResponse("/ui/")
+
     return app
