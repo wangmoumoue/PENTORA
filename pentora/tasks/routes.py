@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..api import Cursor, PageSize, ResourceID, require_json
+from ..collaboration.notifications import NotificationService
 from ..graphs.common import Label, PositiveID
 from .service import TaskService
 
@@ -80,7 +81,15 @@ def get_task(task_id: ResourceID, tasks: Tasks):
 
 @router.post("/{task_id}/control", dependencies=[Depends(require_json)])
 def control_task(task_id: ResourceID, body: TaskControl, tasks: Tasks):
-    return tasks.control(task_id, body.action)
+    result = tasks.control(task_id, body.action)
+    try:
+        NotificationService(tasks.database).create(
+            task_id, "task_status", f"任务状态更新为 {result['status']}",
+            f"action={body.action}",
+        )
+    except Exception:
+        pass
+    return result
 
 @router.get("/{task_id}/activity")
 def task_activity(task_id: ResourceID, tasks: Tasks, after_id: Cursor = 0, limit: PageSize = 50):

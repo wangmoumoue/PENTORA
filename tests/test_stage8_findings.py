@@ -68,6 +68,13 @@ def test_security_headers_create_unconfirmed_finding_and_verify(client, lab_url)
     assert result["result"]["missing_headers"]
     assert result["ingest"]["finding_ids"]
 
+    repeated = client.post(
+        f"/api/tasks/{task['id']}/tools/web_security_headers/run",
+        json={"arguments": {"url": lab_url}, "intent_id": intent["id"], "node_id": intent["id"]},
+    )
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["ingest"]["finding_ids"] == result["ingest"]["finding_ids"]
+
     findings = client.get(f"/api/tasks/{task['id']}/findings").json()
     assert len(findings) == 1
     finding = findings[0]

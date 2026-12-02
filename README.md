@@ -227,7 +227,7 @@ PENTORA_TEST_PG_DSN='postgresql://user:password@127.0.0.1:5432/postgres' \
   .venv/bin/python -m pytest -q
 ```
 
-测试会话会用该 DSN 创建 `pentora_test_<随机值>` 数据库，启动 FastAPI 生命周期并执行全部迁移，结束后终止连接并删除测试库。`PENTORA_TEST_PG_DSN` 未设置时回退到 `config.json` 或 `PENTORA_PG_DSN`。测试覆盖任务环境与生命周期、任务选项/分类/补丁/删除、CIDR/URL 资产、根域名与 /24、/48 网段、公司范围归属、发现节点来源、Intent 血缘与 claim 租约、证据引用、目标导入与越界拒绝、DNS/HTTP/靶场清单写回、Planner/Worker/Engine 规划执行、Intent 依赖、工具限流与 target_gate、Engine 事件/运行记录、Goals/Planner/Worker/Main Agent 的 LLM 路径和 fallback、安全响应头/目录列表检查、候选 Finding、证据绑定、受控验证和复测、Skills/Side Question/报告/归档/通知/LLM Recorder/资产补充/MCP 注册，以及 Vue 2 构建资源、前端深链接和平台聚合接口。
+测试会话会用该 DSN 创建 `pentora_test_<随机值>` 数据库，启动 FastAPI 生命周期并执行全部迁移，结束后终止连接并删除测试库。`PENTORA_TEST_PG_DSN` 未设置时回退到 `config.json` 或 `PENTORA_PG_DSN`。测试覆盖任务环境与生命周期、任务选项/分类/补丁/删除、CIDR/URL 资产、根域名与 /24、/48 网段、公司范围归属、发现节点来源、Intent 血缘与 claim 租约、证据引用、目标导入与越界拒绝、DNS/HTTP/靶场清单写回、Planner/Worker/Engine 规划执行、Intent 依赖、工具限流与 target_gate、Engine 事件/运行记录、Goals/Planner/Worker/Main Agent 的 LLM 路径和 fallback、安全响应头/目录列表检查、候选 Finding、证据绑定、受控验证和复测、Skills/Side Question/报告/归档/通知/LLM Recorder/资产补充/MCP 注册与 tools/call、内部图谱工具、Finding 去重，以及 Vue 2 构建资源、前端深链接和平台聚合接口。
 
 ### 三、Asset Graph 扩展
 
@@ -251,6 +251,8 @@ PENTORA_TEST_PG_DSN='postgresql://user:password@127.0.0.1:5432/postgres' \
 - 新增采集适配器：`dns_lookup` 使用本地解析器；`http_probe` 只执行 GET/HEAD，不跟随重定向，返回状态码、标题、服务端和长度摘要；`lab_inventory` 将本地靶场资产清单归一化为资产写入。三者都声明可校验的目标集合。
 - 工具执行在调用适配器前加载任务范围和公司范围，逐个目标判断。任一目标越界时整次调用被拒绝并返回 403，同时写入 `tool_usage.status = 'rejected'` 的审计记录，适配器不会被执行。
 - 采集成功后，`pentora/tools/pipeline.py` 在同一事务中把结果写入双图：资产去重/补全并关联任务（来源节点为本次事实）、建立 `resolves_to`/`hosted_on`/`in_network` 等关系、创建 `fact` 节点并锚定资产、写入 `activity` 活动，原始结果通过 `tool_usage.result` 和事实载荷中的 `tool_usage_id` 关联。传入 `intent_id` 时自动建立 `intent --yields--> fact`，`complete_intent` 为真时把 Intent 置为 `done`。
+- 新增 Agent 内部图谱工具：`list_assets`、`insert_assets`、`list_facts`、`record_fact`。它们通过 `ToolExecutor` 执行，使用 `ToolRuntime` 上下文访问当前 task/exploration，供多个 Worker 共享资产和 Fact。
+- 新增 MCP 执行工具：`mcp_list_tools` 查询缓存，`mcp_call` 通过 JSON-RPC `tools/call` 调用本地 MCP Server；仍然经过统一范围/策略/审计入口。
 ## 与 ARTEX 源码对齐（迁移 19–29）
 
 本次以 ARTEX `db/schema.sql`、`db/tasks.go`、`db/assets.go`、`db/exploration.go` 为基准，补齐了第一至四阶段的核心字段和逻辑。
@@ -306,8 +308,11 @@ agents/
     llm.py              # DeepSeek/LLM Worker 策略
     prompts.py          # 中文 Worker 提示词
   main_agent.py         # Main Agent 操作者交互
+  graph/
+    state.py            # LangGraph AgentGraphState
+    graph.py            # prepare → goals → plan → execute → evaluate
   engine/
-    engine.py           # Planner + Worker 池 + 生命周期 + 事件
+    engine.py           # 调用 LangGraph + 运行生命周期
     events.py           # 进程内事件总线
   providers/
     base.py             # LLMProvider 协议
@@ -331,11 +336,13 @@ agents/
 - 工具调用仍统一经过 `ToolExecutor`，记录 `agent_key`（worker 身份）、`node_id`、`intent_id`、原始结果、错误和耗时。
 - 证据导入、审批历史和 `tool_usage` 查询接口保持可用。
 
-### 阶段 6：Agent Engine
+### 阶段 6：Agent Engine（LangGraph）
 
+- Agent 循环由 **LangGraph `StateGraph`** 编排：`prepare → goals → plan → execute → evaluate`。
+- `round_graph` 用于单轮 `/agents/round`；`run_graph` 用于多轮 `/agents/run`，`evaluate` 负责收敛和下一轮路由。
 - `agent_runs` 记录每次 `run` 的生命周期、最大 Worker/轮次、轮次和结束状态。
 - `agent_events` 记录 `plan.completed`、`worker.result`、`intent.reclaimed` 等事件；`AgentEventBus` 提供进程内订阅/发布。
-- Engine 每轮先回收心跳过期的 `running` Intent，再运行 Planner，然后用多个 Worker 并发领取。
+- LangGraph 只负责控制流；资产、Fact、Finding、Activity 的写回仍在工具流水线和 `AgentStore` 中。
 - Worker 执行期间发送心跳；claim TTL 由 `PENTORA_INTENT_TTL_SECONDS` 控制。
 - 支持 Intent `depends_on`：依赖未 `done` 的 Intent 不会被 claim；依赖完成后才进入可执行队列。
 - Worker 支持有限次重试（`retries`），超时、异常、范围拒绝、策略拒绝分别记录并 settle。
@@ -490,7 +497,8 @@ verify(finding 1, confirmed) -> status=confirmed, verification_status=verified
 
 - `notifications` 表记录 Finding 验证、复测、报告和归档事件。
 - `GET /api/notifications`、`POST /api/notifications/{id}/read`。
-- `mcp_servers`、`mcp_tools_cache` 提供本地 MCP 服务注册和 `tools/list` 发现；MCP URL 仅允许 localhost/127.0.0.1/::1。当前阶段只实现发现和缓存，未把动态 MCP 工具接入执行入口。
+- `mcp_servers`、`mcp_tools_cache` 提供本地 MCP 服务注册和 `tools/list` 发现；MCP URL 仅允许 localhost/127.0.0.1/::1。
+- `mcp_call` 工具已支持 JSON-RPC `tools/call`，调用结果进入 `tool_usage` 审计；目前是通用代理，尚未把每个 MCP 工具展开成独立的动态工具 Schema。
 
 ### 已验证的协作流程
 
@@ -594,3 +602,13 @@ pnpm build     # 更新 frontend/dist
 9. 生成归档并查看快照。
 
 前端是独立的 Vue 2 项目：开发时运行 `pnpm dev`，由 Vite 代理 `/api`；发布时运行 `pnpm build`，FastAPI 直接服务 `frontend/dist`。后端聚合接口不依赖前端框架。
+
+## 文档索引
+
+- [ARTEX 源码与 PENTORA 原型差距分析](docs/ARTEX_GAP_ANALYSIS.md)
+- [PENTORA → ARTEX 等价实现路线图](docs/ARTEX_EQUIVALENCE_ROADMAP.md)
+- [阶段 1–10 实现审计](docs/STAGE_1_10_AUDIT.md)
+- [Agent 模块说明](pentora/agents/README.md)
+- [Findings 模块说明](pentora/findings/README.md)
+- [Web 后端读模型](pentora/web/README.md)
+- [Vue 2 前端项目](frontend/README.md)

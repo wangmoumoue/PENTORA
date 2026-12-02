@@ -24,6 +24,7 @@
                 <button v-if="canVerify(finding)" class="btn small ghost" @click="$emit('verify', { id: finding.id, decision: 'inconclusive' })">不确定</button>
                 <button class="btn small" @click="$emit('retest', finding.id)">复测</button>
                 <button class="btn small ghost" @click="$emit('evidence', finding.id)">证据</button>
+                <button class="btn small ghost" @click="$emit('detail', finding)">详情</button>
               </div>
             </td>
           </tr>

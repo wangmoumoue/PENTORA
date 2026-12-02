@@ -57,6 +57,9 @@ def test_skills_and_side_questions(client):
     assert client.post("/api/skills/basic-recon/use", json={}).status_code == 200
 
     task = create_task(client)
+    assert client.post(f"/api/tasks/{task['id']}/control", json={"action": "start"}).status_code == 200
+    notifications = client.get(f"/api/notifications?task_id={task['id']}").json()
+    assert any(item["kind"] == "task_status" for item in notifications)
     question = client.post(
         f"/api/tasks/{task['id']}/side-questions",
         json={"question": "当前任务应该先做什么？"},
@@ -166,4 +169,4 @@ def test_enrichment_job_and_mcp_local_registry(client, lab_url):
     assert bad.status_code == 422
     good = client.post("/api/mcp/servers", json={"name": "lab", "url": "http://127.0.0.1:9/mcp"})
     assert good.status_code == 201, good.text
-    assert client.get("/api/mcp/servers").json()[0]["name"] == "lab"
+    assert any(item["name"] == "lab" for item in client.get("/api/mcp/servers").json())

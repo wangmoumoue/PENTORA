@@ -80,6 +80,7 @@
               @verify="verifyFinding"
               @retest="retestFinding"
               @evidence="bindEvidence"
+              @detail="showFindingDetail"
             />
             <ToolsView
               v-else-if="tab === 'tools'"
@@ -373,6 +374,20 @@ export default {
         this.notify(error.message, true);
       } finally {
         this.busy = false;
+      }
+    },
+    async showFindingDetail(finding) {
+      try {
+        const [evidence, retests] = await Promise.all([
+          api(`/tasks/${this.selectedId}/findings/${finding.id}/evidence`),
+          api(`/tasks/${this.selectedId}/findings/${finding.id}/retests`),
+        ]);
+        this.showText(
+          `Finding #${finding.id} 详情`,
+          JSON.stringify({ finding, evidence, retests }, null, 2),
+        );
+      } catch (error) {
+        this.notify(error.message, true);
       }
     },
     async bindEvidence(id) {

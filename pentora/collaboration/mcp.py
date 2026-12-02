@@ -106,3 +106,31 @@ class MCPService:
             return conn.execute(
                 "SELECT * FROM mcp_tools_cache WHERE server_id = %s ORDER BY name", (server_id,),
             ).fetchall()
+
+    def call(self, server_id, tool_name, arguments):
+        with self.database.connect() as conn:
+            server = conn.execute(
+                "SELECT * FROM mcp_servers WHERE id = %s", (server_id,),
+            ).fetchone()
+            if server is None:
+                raise LookupError("MCP server not found")
+            if not server["enabled"]:
+                raise ValueError("MCP server is disabled")
+        self._check_url(server["url"])
+        payload = {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool_name, "arguments": arguments},
+        }
+        try:
+            response = httpx.post(
+                server["url"], json=payload, headers=server["headers"] or {}, timeout=30,
+            )
+            data = response.json()
+        except Exception as exc:
+            raise ValueError(f"MCP tools/call failed: {exc}") from exc
+        if data.get("error"):
+            raise ValueError(f"MCP tools/call error: {data['error']}")
+        result = data.get("result")
+        if not isinstance(result, dict):
+            result = {"content": result}
+        return result

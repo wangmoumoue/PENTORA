@@ -86,6 +86,66 @@ def _record_fact(conn, exploration_id, summary, detail, payload, asset_ids, *,
 
 def _create_finding(conn, *, task_id, exploration_id, usage_id, tool_key, candidate,
                     asset_ids, intent_id=None, fact_id=None, actor="tool"):
+    asset_ids = sorted(dict.fromkeys(asset_ids))
+    existing = conn.execute(
+        """
+        SELECT * FROM findings
+        WHERE task_id = %s AND vulnclass = %s AND name = %s AND asset_ids = %s
+          AND status NOT IN ('false_positive', 'ignored', 'duplicate')
+        ORDER BY id DESC LIMIT 1
+        """, (
+            task_id, candidate.get("vulnclass") or "", candidate.get("name") or "",
+            Jsonb(asset_ids),
+        ),
+    ).fetchone()
+    if existing is not None:
+        evidence = candidate.get("evidence") or ""
+        merged = existing["evidence"] or ""
+        if evidence and evidence not in merged:
+            merged = f"{merged}\n---\n{evidence}".strip()
+        finding = conn.execute(
+            """
+            UPDATE findings SET
+                evidence = %s,
+                confidence = GREATEST(confidence, %s),
+                trigger = CASE WHEN trigger = '' THEN %s ELSE trigger END,
+                summary = CASE WHEN summary = '' THEN %s ELSE summary END,
+                updated_at = now()
+            WHERE id = %s RETURNING *
+            """, (
+                merged, int(candidate.get("confidence") or 0), candidate.get("trigger") or "",
+                candidate.get("summary") or "", existing["id"],
+            ),
+        ).fetchone()
+        if intent_id is not None:
+            conn.execute(
+                """
+                INSERT INTO exploration_edges (exploration_id, src_id, rel, dst_id)
+                VALUES (%s, %s, 'yields', %s) ON CONFLICT DO NOTHING
+                """, (exploration_id, intent_id, existing["node_id"]),
+            )
+        if fact_id is not None:
+            conn.execute(
+                """
+                INSERT INTO exploration_edges (exploration_id, src_id, rel, dst_id)
+                VALUES (%s, %s, 'proves', %s) ON CONFLICT DO NOTHING
+                """, (exploration_id, fact_id, existing["node_id"]),
+            )
+        conn.execute(
+            """
+            INSERT INTO activity (
+                exploration_id, node_id, kind, summary, detail, tool, tool_use_id, metadata
+            ) VALUES (%s, %s, 'finding_deduplicated', %s, %s, %s, %s, %s)
+            """, (
+                exploration_id, existing["node_id"], candidate.get("name") or "候选发现",
+                "重复检查结果合并到已有 Finding", tool_key, str(usage_id),
+                Jsonb({"finding_id": existing["id"], "confidence": finding["confidence"]}),
+            ),
+        )
+        node = conn.execute(
+            "SELECT * FROM exploration_nodes WHERE id = %s", (existing["node_id"],),
+        ).fetchone()
+        return finding, node
     finding_payload = {
         "summary": candidate.get("name") or candidate.get("vulnclass") or "安全候选发现",
         "detail": candidate.get("summary") or "",

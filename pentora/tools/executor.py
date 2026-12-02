@@ -21,6 +21,7 @@ from .base import ToolExecutionError
 from .pipeline import ingest_collection
 from .process import OfflineProcessError
 from .registry import TOOLS
+from .runtime import ToolRuntime, tool_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -164,9 +165,15 @@ class ToolExecutor:
         except Exception:
             logger.exception("failed to record tool error", extra={"usage_id": usage_id})
 
-    def _run_with_timeout(self, adapter, parsed):
+    def _run_with_timeout(self, adapter, parsed, runtime=None):
+        def execute():
+            if runtime is None:
+                return adapter.run(parsed)
+            with tool_runtime(runtime):
+                return adapter.run(parsed)
+
         pool = ThreadPoolExecutor(max_workers=1)
-        future = pool.submit(adapter.run, parsed)
+        future = pool.submit(execute)
         try:
             return future.result(timeout=self.policy.max_tool_seconds)
         except FutureTimeout as exc:
@@ -284,7 +291,11 @@ class ToolExecutor:
 
         started = time.perf_counter()
         try:
-            raw = self._run_with_timeout(adapter, parsed)
+            runtime = ToolRuntime(
+                self.database, task_id, context["exploration_id"],
+                context["company_id"], actor, intent_id,
+            )
+            raw = self._run_with_timeout(adapter, parsed, runtime)
             output = adapter.output_model.model_validate(raw).model_dump(mode="json")
         except ToolExecutionTimeout as exc:
             duration_ms = int((time.perf_counter() - started) * 1000)

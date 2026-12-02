@@ -1,5 +1,7 @@
 # Agent 模块
 
+Agent 循环由 **LangGraph** 编排，角色实现仍保持独立模块：
+
 ```
 pentora/agents/
 ├── contracts.py          # Planner/Worker/Engine 共享数据结构和协议
@@ -19,22 +21,44 @@ pentora/agents/
 │   ├── llm.py            # DeepSeek/LLM 工具选择
 │   └── prompts.py        # 中文 Worker 提示词
 ├── main_agent.py         # Main Agent 操作者交互
+├── graph/
+│   ├── state.py          # LangGraph AgentGraphState
+│   └── graph.py          # prepare → goals → plan → execute → evaluate
 ├── engine/
-│   ├── engine.py         # Planner + Worker 池 + 运行生命周期
+│   ├── engine.py         # 调用 LangGraph，维护 agent_runs 生命周期
 │   └── events.py         # 进程内事件总线
 ├── providers/
 │   ├── base.py           # LLMProvider 协议
-│   └── deepseek.py       # DeepSeek OpenAI-compatible Provider
+│   ├── deepseek.py       # DeepSeek OpenAI-compatible Provider
+│   ├── pool.py           # Provider 池/失败切换
+│   └── recording.py      # LLM 调用记录
 ├── service.py            # 应用服务
 ├── routes.py             # /api/tasks/{id}/agents/*
 └── schema.py             # agent_runs / agent_events / tool_usage 状态
 ```
 
+## LangGraph 编排
+
+`AgentEngine` 构造两个编译后的图：
+
+- `round_graph`：`prepare → goals → plan → execute`
+- `run_graph`：`prepare → goals → plan → execute → evaluate → (plan | END)`
+
+节点职责：
+
+1. `prepare`：加载任务上下文，回收过期 claim。
+2. `goals`：没有 goal 时运行 GoalAgent。
+3. `plan`：调用装配了 LLM/规则策略的 Planner。
+4. `execute`：并发启动 Worker，领取并执行 Intent。
+5. `evaluate`（仅 `run`）：根据计划完成度、Worker 状态、轮次预算和任务状态决定继续或结束。
+
+HTTP API 和既有 `RoundResult`/`RunResult` 契约不变。LangGraph 只负责控制流；资产、Fact、Finding、Activity 的写回仍在工具流水线和 `AgentStore` 中完成。
+
 ## 运行流程
 
 1. Goals 从任务 goal 生成 goal 和 allow/deny 约束（LLM 或 fallback）。
 2. Planner 读取 goal、fact、intent、资产和范围，生成结构化 Intent。
-3. Engine 回收过期 claim，运行 Planner，然后并发启动 Worker。
+3. LangGraph `execute` 节点并发启动 Worker。
 4. Worker 用 `FOR UPDATE SKIP LOCKED` 原子领取 Intent，发送心跳。
 5. Worker 通过 `ToolExecutor` 执行工具；范围、限流、并发、审批和超时由 `ToolPolicy` 统一检查。
 6. 工具流水线把资产、Fact、Activity 和原始结果写回双图。
