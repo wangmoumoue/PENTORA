@@ -5,6 +5,7 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+from fake_agent_provider import FakeAgentProvider
 from pentora.config import Settings
 from pentora.server import create_app
 
@@ -41,8 +42,13 @@ def database_dsn():
 
 @pytest.fixture
 def client(database_dsn):
+    # Deterministic chat provider: PlannerAgent/WorkerAgent need chat, not the
+    # legacy one-shot completion API.
     settings = Settings(database_dsn=database_dsn, port=8787, log_level="INFO", log_format="text")
-    with TestClient(create_app(settings), base_url="http://127.0.0.1") as test_client:
+    with TestClient(
+        create_app(settings, provider=FakeAgentProvider()),
+        base_url="http://127.0.0.1",
+    ) as test_client:
         yield test_client
 
 

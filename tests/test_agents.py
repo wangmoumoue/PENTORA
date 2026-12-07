@@ -80,7 +80,7 @@ def test_planner_worker_dns_roundtrip(client):
     replanned = client.post(f"/api/tasks/{task['id']}/agents/plan", json={})
     assert replanned.status_code == 200
     assert replanned.json()["created_intent_ids"] == []
-    assert replanned.json()["completed"] is True
+    assert replanned.json()["completed"] is False
 
     status = client.get(f"/api/tasks/{task['id']}/agents/status").json()
     assert status["open_intents"] == 0

@@ -46,5 +46,19 @@ class RecordingProvider:
         self._record(task_id, purpose, "success", latency)
         return response
 
+    def chat(self, messages, tools=None):
+        task_id = CURRENT_TASK_ID.get()
+        purpose = CURRENT_PURPOSE.get() or ""
+        started = time.perf_counter()
+        try:
+            response = self.provider.chat(messages, tools)
+        except Exception as exc:
+            latency = int((time.perf_counter() - started) * 1000)
+            self._record(task_id, purpose, "error", latency, str(exc))
+            raise
+        latency = int((time.perf_counter() - started) * 1000)
+        self._record(task_id, purpose, "success", latency)
+        return response
+
     def __bool__(self):
         return bool(self.provider)

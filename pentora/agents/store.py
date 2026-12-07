@@ -234,13 +234,16 @@ class AgentStore:
                 ),
             ).fetchone()
 
-    def start_run(self, task_id, max_workers, max_rounds):
+    def start_run(self, task_id, max_workers, max_rounds, lease_owner=None):
         with self.database.connect() as conn:
             return conn.execute(
                 """
-                INSERT INTO agent_runs (task_id, state, max_workers, max_rounds)
-                VALUES (%s, 'running', %s, %s) RETURNING *
-                """, (task_id, max_workers, max_rounds),
+                INSERT INTO agent_runs (
+                    task_id, state, max_workers, max_rounds, lease_owner,
+                    heartbeat_at, checkpoint
+                ) VALUES (%s, 'running', %s, %s, %s, now(), '{}'::jsonb)
+                RETURNING *
+                """, (task_id, max_workers, max_rounds, lease_owner),
             ).fetchone()
 
     def update_run(self, run_id, state=None, round_no=None, error=""):
@@ -251,10 +254,51 @@ class AgentStore:
                     state = COALESCE(%s, state),
                     round_no = COALESCE(%s, round_no),
                     error = %s,
-                    finished_at = CASE WHEN %s IN ('done', 'failed', 'stopped', 'paused')
+                    finished_at = CASE WHEN %s IN ('done', 'failed', 'stopped', 'paused', 'interrupted')
                         THEN now() ELSE finished_at END
                 WHERE id = %s RETURNING *
                 """, (state, round_no, error, state, run_id),
+            ).fetchone()
+
+    def save_checkpoint(self, run_id, checkpoint, round_no=None):
+        with self.database.connect() as conn:
+            return conn.execute(
+                """
+                UPDATE agent_runs SET
+                    checkpoint = %s,
+                    round_no = COALESCE(%s, round_no),
+                    heartbeat_at = now()
+                WHERE id = %s RETURNING *
+                """, (Jsonb(checkpoint), round_no, run_id),
+            ).fetchone()
+
+    def heartbeat_run(self, run_id):
+        with self.database.connect() as conn:
+            return conn.execute(
+                """
+                UPDATE agent_runs SET heartbeat_at = now()
+                WHERE id = %s AND state = 'running'
+                RETURNING id
+                """, (run_id,),
+            ).fetchone()
+
+    def finish_run(self, run_id, state, reason=""):
+        reason = reason or ""
+        error = reason[:4000] if state in ("failed", "interrupted") else ""
+        cancel_reason = (
+            reason[:1000] if state in ("paused", "stopped", "interrupted") else None
+        )
+        with self.database.connect() as conn:
+            return conn.execute(
+                """
+                UPDATE agent_runs SET
+                    state = %s,
+                    error = %s,
+                    cancel_reason = %s,
+                    heartbeat_at = now(),
+                    finished_at = now()
+                WHERE id = %s RETURNING *
+                """, (state, error, cancel_reason, run_id),
             ).fetchone()
 
     def mark_exploration(self, context, status):

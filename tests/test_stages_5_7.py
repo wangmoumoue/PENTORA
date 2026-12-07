@@ -1,32 +1,10 @@
 import json
+import time
 
 from conftest import create_task
 from pentora.agents.llm_utils import extract_json
-from pentora.agents.providers.base import LLMResponse
+from fake_agent_provider import FakeAgentProvider
 from pentora.agents.service import AgentService
-
-
-class FakeProvider:
-    def complete(self, system_prompt, user_prompt, tools=None):
-        if "Goals Agent" in system_prompt:
-            payload = {
-                "goals": [{"summary": "梳理 localhost 资产", "detail": "只做基础信息收集"}],
-                "constraints": [{"kind": "deny", "text": "不执行破坏性操作"}],
-            }
-        elif "Planner" in system_prompt:
-            payload = {
-                "intents": [{
-                    "summary": "解析 localhost",
-                    "tool_key": "dns_lookup",
-                    "arguments": {"host": "localhost"},
-                    "priority": 5,
-                }],
-            }
-        elif "Worker" in system_prompt:
-            payload = {"tool_key": "dns_lookup", "arguments": {"host": "localhost"}}
-        else:
-            payload = {"reply": "请先解析 localhost，再根据结果决定下一步。"}
-        return LLMResponse(content=json.dumps(payload), tool_calls=[])
 
 
 def _started_task(client, targets=("localhost",)):
@@ -41,7 +19,7 @@ def _started_task(client, targets=("localhost",)):
 def test_llm_goals_planner_worker_and_main_agent(client):
     task = _started_task(client)
     database = client.app.state.database
-    service = AgentService(database, FakeProvider())
+    service = AgentService(database, FakeAgentProvider())
 
     goals = service.goals(task["id"])
     assert len(goals["created_goal_ids"]) == 1
@@ -64,14 +42,24 @@ def test_engine_run_writes_runs_and_events(client):
     task = _started_task(client)
     response = client.post(
         f"/api/tasks/{task['id']}/agents/run",
-        json={"max_rounds": 2, "max_workers": 2, "retries": 1},
+        json={"max_rounds": 10, "max_workers": 2, "retries": 1},
     )
-    assert response.status_code == 200, response.text
+    assert response.status_code == 202, response.text
     body = response.json()
-    assert body["run"]["state"] in ("done", "paused")
-    assert body["rounds"]
-    runs = client.get(f"/api/tasks/{task['id']}/agents/runs").json()
-    assert runs[0]["id"] == body["run"]["id"]
+    run_id = body["run"]["id"]
+
+    deadline = time.time() + 15
+    run = None
+    while time.time() < deadline:
+        runs = client.get(f"/api/tasks/{task['id']}/agents/runs").json()
+        run = next((item for item in runs if item["id"] == run_id), None)
+        if run and run["state"] in ("done", "paused", "failed", "stopped", "interrupted"):
+            break
+        time.sleep(0.05)
+
+    assert run is not None, body
+    assert run["state"] in ("done", "paused"), run
+    assert run["checkpoint"]
     events = client.get(f"/api/tasks/{task['id']}/agents/events").json()
     kinds = {item["kind"] for item in events}
     assert "plan.completed" in kinds
@@ -160,7 +148,17 @@ def test_run_pauses_when_round_budget_leaves_open_intents(client):
         f"/api/tasks/{task['id']}/agents/run",
         json={"max_rounds": 1, "max_workers": 1},
     )
-    assert response.status_code == 200, response.text
-    assert response.json()["run"]["state"] == "paused"
+    assert response.status_code == 202, response.text
+    run_id = response.json()["run"]["id"]
+    deadline = time.time() + 15
+    run = None
+    while time.time() < deadline:
+        runs = client.get(f"/api/tasks/{task['id']}/agents/runs").json()
+        run = next((item for item in runs if item["id"] == run_id), None)
+        if run and run["state"] in ("done", "paused", "failed", "stopped", "interrupted"):
+            break
+        time.sleep(0.05)
+    assert run is not None
+    assert run["state"] == "paused", run
     status = client.get(f"/api/tasks/{task['id']}/agents/status").json()
     assert status["open_intents"] >= 1

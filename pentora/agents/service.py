@@ -1,13 +1,13 @@
-"""Application service around Goals, Planner, Worker and Engine."""
+"""Application service around Goals, PlannerAgent, WorkerAgent and Engine."""
+
+from concurrent.futures import ThreadPoolExecutor
 
 from .context import load_task_context
-from .engine.engine import AgentEngine
+from .contracts import RoundResult
 from .goals.agent import GoalAgent
 from .main_agent import MainAgent
-from .planner.llm import LLMPlannerStrategy
-from .planner.planner import Planner
+from .planner.agent import PlannerAgent
 from .store import AgentStore
-from .worker.llm import LLMWorkerStrategy
 from .worker.worker import Worker
 
 
@@ -27,6 +27,10 @@ class AgentService:
     def _ensure_running(context):
         if context.status != "running":
             raise AgentStateError(f"task is {context.status}; start it before running agents")
+
+    def _require_chat(self):
+        if self.provider is None or not hasattr(self.provider, "chat"):
+            raise AgentStateError("PlannerAgent/WorkerAgent require a chat-capable provider")
 
     def status(self, task_id):
         context = self._context(task_id)
@@ -48,30 +52,38 @@ class AgentService:
     def plan(self, task_id):
         context = self._context(task_id)
         self._ensure_running(context)
-        strategy = LLMPlannerStrategy(self.provider) if self.provider is not None else None
-        return Planner(self.database, strategy=strategy).plan(task_id)
+        self._require_chat()
+        if not context.goals:
+            GoalAgent(self.database, self.provider).decompose(task_id)
+        return PlannerAgent(self.database, self.provider).plan(task_id, events=[])
 
     def worker(self, task_id, owner="worker-1", intent_id=None):
         context = self._context(task_id)
         self._ensure_running(context)
-        strategy = LLMWorkerStrategy(self.provider) if self.provider is not None else None
-        return Worker(self.database, strategy=strategy).run_once(
+        self._require_chat()
+        return Worker(self.database, provider=self.provider).run_agent(
             task_id, owner=owner, intent_id=intent_id,
         )
 
     def round(self, task_id, max_workers=2, retries=0):
         context = self._context(task_id)
         self._ensure_running(context)
-        return AgentEngine(
-            self.database, max_workers, provider=self.provider,
-        ).run_round(task_id, retries=retries)
-
-    def run(self, task_id, max_rounds=3, max_workers=2, retries=0):
-        context = self._context(task_id)
-        self._ensure_running(context)
-        return AgentEngine(
-            self.database, max_workers, provider=self.provider,
-        ).run(task_id, max_rounds=max_rounds, max_workers=max_workers, retries=retries)
+        self._require_chat()
+        if not context.goals:
+            GoalAgent(self.database, self.provider).decompose(task_id)
+        plan = PlannerAgent(self.database, self.provider).plan(task_id, events=[])
+        workers = []
+        count = max(1, min(int(max_workers or 2), 8))
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            futures = [
+                pool.submit(
+                    Worker(self.database, provider=self.provider).run_agent,
+                    task_id, f"worker-{index + 1}", None, retries,
+                )
+                for index in range(count)
+            ]
+            workers = [future.result() for future in futures]
+        return RoundResult(task_id=task_id, plan=plan, workers=workers)
 
     def message(self, task_id, text):
         return MainAgent(self.database, self.provider).message(task_id, text)

@@ -15,6 +15,7 @@ from .agents.providers.deepseek import build_provider
 from .agents.providers.pool import LLMPool
 from .agents.providers.recording import RecordingProvider
 from .agents.routes import router as agent_router
+from .agents.engine import TaskSupervisor
 from .governance.routes import router as target_approval_router
 from .governance.targets import router as target_scope_router
 from .graphs.exploration.routes import router as exploration_router
@@ -34,7 +35,7 @@ from .web.routes import router as platform_router
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         config = settings or Settings.load()
@@ -48,10 +49,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await run_in_threadpool(initialize_database)
         app.state.database = database
         app.state.tasks = TaskService(database)
-        raw_llm = build_provider(config)
+        raw_llm = provider if provider is not None else build_provider(config)
         app.state.llm = RecordingProvider(database, LLMPool([raw_llm])) if raw_llm else None
+        app.state.supervisor = TaskSupervisor(database, app.state.llm)
+        await run_in_threadpool(app.state.supervisor.recover)
         logger.info("PostgreSQL schema ready")
-        yield
+        try:
+            yield
+        finally:
+            await run_in_threadpool(app.state.supervisor.shutdown)
 
     app = FastAPI(title="PENTORA", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])

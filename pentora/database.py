@@ -3,7 +3,7 @@
 import psycopg
 from psycopg.rows import dict_row
 
-from .agents.schema import AGENT_ENGINE_SCHEMA
+from .agents.schema import AGENT_ENGINE_SCHEMA, AGENT_RUNTIME_SCHEMA
 from .collaboration.schema import COLLABORATION_SCHEMA
 from .findings.schema import FINDINGS_SCHEMA
 from .governance.schema import TARGET_APPROVAL_SCHEMA
@@ -87,6 +87,7 @@ MIGRATIONS = {
     27: AGENT_ENGINE_SCHEMA,
     28: FINDINGS_SCHEMA,
     29: COLLABORATION_SCHEMA,
+    30: AGENT_RUNTIME_SCHEMA,
 }
 
 

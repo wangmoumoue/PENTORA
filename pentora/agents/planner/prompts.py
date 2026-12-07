@@ -1,39 +1,4 @@
-"""Chinese prompt templates for a future LLM Planner.
-
-The default Planner is deterministic, but the system prompt and context block
-are kept here so the LLM-backed strategy can reuse the same wording.
-"""
-
-import json
-
-PLANNER_SYSTEM_PROMPT = """你是 PENTORA 的 Planner，负责在授权范围内把任务目标拆解为可执行的 Intent。
-
-规则：
-1. 只规划任务授权范围内、且尚未被事实覆盖的目标。
-2. 每个 Intent 必须给出目标、建议工具和结构化参数，不能只输出自然语言建议。
-3. 优先补齐缺失的基础信息，避免重复创建已经存在或正在执行的 Intent。
-4. 不要执行工具；执行由 Worker 完成。
-5. 不得建议越权、破坏性、持久化或影响真实业务的操作。
-6. 输出应能追溯到 goal 和已有 fact。
-7. 只输出 JSON，不要输出 Markdown 或解释。
-
-可用工具：dns_lookup（参数 host）、http_probe（参数 url）、lab_inventory（参数 source、assets）、sha256_text（参数 text）。
-
-输出格式：
-{
-  "intents": [
-    {
-      "summary": "意图摘要",
-      "detail": "补充说明",
-      "tool_key": "dns_lookup",
-      "arguments": {"host": "example.test"},
-      "priority": 10,
-      "anchor_asset_ids": [1]
-    }
-  ]
-}
-"""
-
+"""Context rendering shared by Main Agent and planner tests."""
 
 def render_context(context, limit=40):
     def payload(node):

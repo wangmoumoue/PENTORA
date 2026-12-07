@@ -80,8 +80,16 @@ def get_task(task_id: ResourceID, tasks: Tasks):
     return tasks.get(task_id)
 
 @router.post("/{task_id}/control", dependencies=[Depends(require_json)])
-def control_task(task_id: ResourceID, body: TaskControl, tasks: Tasks):
+def control_task(task_id: ResourceID, body: TaskControl, request: Request, tasks: Tasks):
     result = tasks.control(task_id, body.action)
+    supervisor = getattr(request.app.state, "supervisor", None)
+    if supervisor is not None:
+        if body.action == "pause":
+            supervisor.pause(task_id)
+        elif body.action == "stop":
+            supervisor.stop(task_id)
+        else:
+            supervisor.wake(task_id)
     try:
         NotificationService(tasks.database).create(
             task_id, "task_status", f"任务状态更新为 {result['status']}",

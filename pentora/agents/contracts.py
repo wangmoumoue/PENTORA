@@ -40,6 +40,12 @@ class WorkerResult:
     tool_key: str | None = None
     usage_id: int | None = None
     fact_node_id: int | None = None
+    usage_ids: tuple[int, ...] = ()
+    fact_node_ids: tuple[int, ...] = ()
+    finding_ids: tuple[int, ...] = ()
+    asset_ids: tuple[int, ...] = ()
+    tool_calls: int = 0
+    summary: str = ""
     error: str = ""
 
 

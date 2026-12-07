@@ -22,13 +22,10 @@ class DeepSeekProvider:
         self.timeout_seconds = timeout_seconds
         self.temperature = temperature
 
-    def complete(self, system_prompt, user_prompt, tools=None):
+    def chat(self, messages, tools=None):
         payload = {
             "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            "messages": messages,
             "temperature": self.temperature,
             "stream": False,
         }
@@ -58,6 +55,15 @@ class DeepSeekProvider:
         content = message.get("content") or ""
         tool_calls = message.get("tool_calls") or []
         return LLMResponse(content=content, tool_calls=tool_calls)
+
+    def complete(self, system_prompt, user_prompt, tools=None):
+        return self.chat(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            tools,
+        )
 
 
 def build_provider(settings):

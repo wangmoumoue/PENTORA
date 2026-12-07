@@ -207,7 +207,7 @@ Compose 使用 PostgreSQL 16，数据库端口绑定到 `127.0.0.1:5432`，数�
 
 ## 第一至四阶段补充
 
-迁移 15–18 分别补充任务环境、CIDR/URL 资产与 URL 范围、Intent 与执行/证据关联、工具输出 Schema；迁移 19–29 进一步按 ARTEX 对齐任务/探索关系、节点类型与租约、任务模板、索引、Agent 审计字段、Engine 事件/运行表、Finding/证据绑定/复测表，以及协作、报告、归档、通知、LLM 记录和 MCP 表。迁移保留既有 PENTORA 扩展。
+迁移 15–18 分别补充任务环境、CIDR/URL 资产与 URL 范围、Intent 与执行/证据关联、工具输出 Schema；迁移 19–30 进一步按 ARTEX 对齐任务/探索关系、节点类型与租约、任务模板、索引、Agent 审计字段、Engine 事件/运行表、Finding/证据绑定/复测表、协作/报告/归档/通知/LLM/MCP 表，以及常驻执行字段。迁移保留既有 PENTORA 扩展。
 
 ### 一、任务环境、上下文与结构化日志
 
@@ -253,7 +253,7 @@ PENTORA_TEST_PG_DSN='postgresql://user:password@127.0.0.1:5432/postgres' \
 - 采集成功后，`pentora/tools/pipeline.py` 在同一事务中把结果写入双图：资产去重/补全并关联任务（来源节点为本次事实）、建立 `resolves_to`/`hosted_on`/`in_network` 等关系、创建 `fact` 节点并锚定资产、写入 `activity` 活动，原始结果通过 `tool_usage.result` 和事实载荷中的 `tool_usage_id` 关联。传入 `intent_id` 时自动建立 `intent --yields--> fact`，`complete_intent` 为真时把 Intent 置为 `done`。
 - 新增 Agent 内部图谱工具：`list_assets`、`insert_assets`、`list_facts`、`record_fact`。它们通过 `ToolExecutor` 执行，使用 `ToolRuntime` 上下文访问当前 task/exploration，供多个 Worker 共享资产和 Fact。
 - 新增 MCP 执行工具：`mcp_list_tools` 查询缓存，`mcp_call` 通过 JSON-RPC `tools/call` 调用本地 MCP Server；仍然经过统一范围/策略/审计入口。
-## 与 ARTEX 源码对齐（迁移 19–29）
+## 与 ARTEX 源码对齐（迁移 19–30）
 
 本次以 ARTEX `db/schema.sql`、`db/tasks.go`、`db/assets.go`、`db/exploration.go` 为基准，补齐了第一至四阶段的核心字段和逻辑。
 
@@ -291,32 +291,28 @@ Agent 代码位于 `pentora/agents/`，按角色和基础设施拆分：
 
 ```
 agents/
-  contracts.py          # IntentDraft、PlanResult、WorkerResult、策略协议
+  contracts.py          # IntentDraft、PlanResult、WorkerResult
   context.py            # 任务/探索/资产/范围快照
   store.py              # Intent 创建、claim/settle、心跳、事件、运行记录
   goals/
     agent.py            # Goals：目标拆解与约束提取
     prompts.py          # 中文 Goals 提示词
   planner/
-    planner.py          # Planner 主流程
-    rules.py            # 确定性规则策略（LLM 不可用时的 fallback）
-    llm.py              # DeepSeek/LLM Planner 策略
-    prompts.py          # 中文 Planner 提示词
+    agent.py            # PlannerAgent：多轮工具规划
+    prompts.py          # 上下文渲染
   worker/
-    worker.py           # claim、心跳、重试、settle
-    rules.py            # 确定性工具选择
-    llm.py              # DeepSeek/LLM Worker 策略
-    prompts.py          # 中文 Worker 提示词
+    worker.py           # claim/心跳/settle + WorkerAgent
+    agent.py            # WorkerAgent：多轮工具执行
+    tools.py            # TOOLS -> OpenAI function schema
+    prompts.py          # 中文 WorkerAgent 提示词
   main_agent.py         # Main Agent 操作者交互
-  graph/
-    state.py            # LangGraph AgentGraphState
-    graph.py            # prepare → goals → plan → execute → evaluate
   engine/
-    engine.py           # 调用 LangGraph + 运行生命周期
-    events.py           # 进程内事件总线
+    supervisor.py       # 进程级 Engine / TaskSupervisor
+    runner.py           # planner_loop + claim_sweep_loop + worker_loop
+    inbox.py            # TaskInbox / debounce
   providers/
     base.py             # LLMProvider 协议
-    deepseek.py         # DeepSeek OpenAI-compatible Provider
+    deepseek.py         # DeepSeek OpenAI-compatible Provider（chat）
   service.py            # 应用服务
   routes.py             # Agent HTTP API
   schema.py             # agent_runs / agent_events / tool_usage 状态迁移
@@ -336,24 +332,22 @@ agents/
 - 工具调用仍统一经过 `ToolExecutor`，记录 `agent_key`（worker 身份）、`node_id`、`intent_id`、原始结果、错误和耗时。
 - 证据导入、审批历史和 `tool_usage` 查询接口保持可用。
 
-### 阶段 6：Agent Engine（LangGraph）
+### 阶段 6：事件驱动 Agent Engine
 
-- Agent 循环由 **LangGraph `StateGraph`** 编排：`prepare → goals → plan → execute → evaluate`。
-- `round_graph` 用于单轮 `/agents/round`；`run_graph` 用于多轮 `/agents/run`，`evaluate` 负责收敛和下一轮路由。
-- `agent_runs` 记录每次 `run` 的生命周期、最大 Worker/轮次、轮次和结束状态。
-- `agent_events` 记录 `plan.completed`、`worker.result`、`intent.reclaimed` 等事件；`AgentEventBus` 提供进程内订阅/发布。
-- LangGraph 只负责控制流；资产、Fact、Finding、Activity 的写回仍在工具流水线和 `AgentStore` 中。
-- Worker 执行期间发送心跳；claim TTL 由 `PENTORA_INTENT_TTL_SECONDS` 控制。
-- 支持 Intent `depends_on`：依赖未 `done` 的 Intent 不会被 claim；依赖完成后才进入可执行队列。
-- Worker 支持有限次重试（`retries`），超时、异常、范围拒绝、策略拒绝分别记录并 settle。
-- `run` 会检查任务暂停/停止状态，Worker 在暂停时释放 claim，停止后不再写回结果。
-- API 增加 `GET /events`、`GET /runs`，`/round` 和 `/run` 支持 `retries`。
+- `TaskSupervisor` 为每个任务维护一个 `TaskRunner`，启动 planner、claim-sweep 和 N 个 worker 线程。
+- `POST /agents/run` 立即返回 202 和 run_id；`agent_runs.checkpoint` 记录轮次、事件、活跃 Intent、Goal 状态和决策。
+- Worker 完成/新 Finding/新资产通过 `TaskInbox` 唤醒 Planner，0.8 秒 debounce 合并后规划。
+- `agent_events` 记录 `plan.completed`、`worker.result`、`finding.created`、`asset.discovered`、`intent.reclaimed`。
+- Planner 是 `PlannerAgent`：多轮工具调用（graph_overview / add_intent / prove_goal / add_hint）。
+- Worker 是 `WorkerAgent`：一个 Intent 内多轮工具调用，工具结果回注模型。
+- 结束由 Goal 驱动：`prove_goal` 把 Goal 置为 `met`；无 open Goal 且无活跃工作才 `done`。
+- `/agents/round` 直接使用 `PlannerAgent` + worker 池，不再走 LangGraph。
 
 ### 阶段 7：核心 Agent 角色
 
 - **Goals**：`POST /goals` 通过 DeepSeek/LLM 将任务目标拆成 goal 和 allow/deny 约束；模型不可用时回退为任务 goal 的单目标。
-- **Planner**：`LLMPlannerStrategy` 读取任务、探索图、资产、范围和约束，生成结构化 Intent；输出不符合工具 Schema 时回退到规则 Planner。
-- **Worker**：`LLMWorkerStrategy` 选择已注册工具和结构化参数；越界、未知工具或模型不可用时回退到规则 Worker。
+- **Planner**：`PlannerAgent` 通过多轮工具调用读取探索图、创建 Intent、证明 Goal；必须有 chat-capable Provider。
+- **Worker**：`WorkerAgent` 在一个 Intent 内多轮调用工具、读取观察后再决策；没有 chat-capable Provider 时直接失败，不回退旧实现。
 - **Main Agent**：`POST /message` 结合当前探索上下文回答操作者问题，并记录 `main_message` 活动；无模型时返回任务状态摘要。
 - **Context**：`context.py` 提供任务、goal、fact、intent、资产、范围、约束和锚点的统一快照；Planner/Worker/Main Agent 的中文提示词都在对应 `prompts.py`。
 
@@ -386,12 +380,18 @@ agents/
 | `POST /plan` | 运行一轮 Planner，生成 Intent |
 | `POST /worker` | 领取并执行一个 Intent；可传 `owner`、`intent_id`、`retries` |
 | `POST /round` | 一轮 Planner + 多个 Worker，`max_workers` 为 1–8 |
-| `POST /run` | 有限轮次自动规划/执行，返回运行记录和轮次结果 |
+| `POST /run` | 启动常驻执行，立即返回 202 和 run_id；后台 runner 持续推进到终止 |
 | `POST /message` | Main Agent 回答操作者问题 |
 | `GET /events` | 分页查询 Agent 事件 |
 | `GET /runs` | 分页查询 Engine 运行记录 |
 
 迁移 27 建立 `agent_runs`、`agent_events`，扩展 `tool_usage` 状态并增加执行中索引；迁移 26 允许记录 `agent_key`。Agent 的工具调用始终经过统一执行入口，不能绕过范围校验、策略检查和审计。
+
+迁移 30 增加常驻执行字段：`agent_runs.lease_owner`、`heartbeat_at`、`checkpoint`、`cancel_reason`，把 `max_rounds` 上限放宽到 1000，并允许 `queued`/`interrupted` 状态。
+
+`POST /run` 由进程级 `TaskSupervisor` 托管：接口立即返回 202 和 run_id，后台 Planner 线程与 Worker 线程池通过任务 inbox 事件驱动；Worker 完成/Finding/资产变化会唤醒 Planner，经 0.8 秒 debounce 合并后规划，并写 `checkpoint`。服务启动时 `recover()` 会把遗留的 `running`/`queued` run 标记为 `interrupted`，对仍处于 `running` 的任务创建新 run 继续；正常关闭会把 run 置为 `paused`，下次可用 `POST /run` 继续。
+
+并发任务上限由 `PENTORA_MAX_RUNNING_TASKS`（默认 4）控制；runner 心跳由 `PENTORA_AGENT_HEARTBEAT_SECONDS`（默认 30 秒）、Planner 巡检由 `PENTORA_PLANNER_HEARTBEAT_SECONDS`（默认 300 秒）、事件合并窗口由 `PENTORA_PLANNER_DEBOUNCE_SECONDS`（默认 0.8 秒）控制。
 
 ## 阶段 8：安全检测与受控验证
 
@@ -607,6 +607,11 @@ pnpm build     # 更新 frontend/dist
 
 - [ARTEX 源码与 PENTORA 原型差距分析](docs/ARTEX_GAP_ANALYSIS.md)
 - [PENTORA → ARTEX 等价实现路线图](docs/ARTEX_EQUIVALENCE_ROADMAP.md)
+- [核心执行链差距与新目标定义](docs/CORE_AGENT_CHAIN_GAP_ANALYSIS.md)
+- [M0：常驻执行内核](docs/M0_RUNTIME.md)
+- [M1：事件驱动运行时](docs/M1_EVENT_DRIVEN.md)
+- [M1.5：WorkerAgent 多轮工具循环](docs/M1_5_WORKER_AGENT.md)
+- [M1.6：探索链路对齐 ARTEX](docs/M1_6_LOOP_PARITY.md)
 - [阶段 1–10 实现审计](docs/STAGE_1_10_AUDIT.md)
 - [Agent 模块说明](pentora/agents/README.md)
 - [Findings 模块说明](pentora/findings/README.md)

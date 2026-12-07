@@ -8,6 +8,7 @@ from pydantic import Field
 
 from ..api import DB, Cursor, PageSize, ResourceID, require_json
 from ..graphs.common import Label, PositiveID, RequestBody
+from .engine import ProviderUnavailable, SupervisorBusy, TaskNotRunning
 from .service import AgentService, AgentStateError
 
 router = APIRouter(prefix="/api/tasks/{task_id}/agents", tags=["Agents"])
@@ -26,7 +27,7 @@ class RoundRequest(RequestBody):
 
 
 class RunRequest(RequestBody):
-    max_rounds: Annotated[int, Field(ge=1, le=10)] = 3
+    max_rounds: Annotated[int, Field(ge=1, le=1000)] = 100
     max_workers: Annotated[int, Field(ge=1, le=8)] = 2
     retries: Annotated[int, Field(ge=0, le=3)] = 0
 
@@ -83,13 +84,33 @@ def round_run(task_id: ResourceID, body: RoundRequest, request: Request, db: DB)
     return _handle(lambda: service(request, db).round(task_id, body.max_workers, body.retries))
 
 
-@router.post("/run", dependencies=JSON)
+@router.post("/run", status_code=202, dependencies=JSON)
 def run(task_id: ResourceID, body: RunRequest, request: Request, db: DB):
-    return _handle(
-        lambda: service(request, db).run(
-            task_id, body.max_rounds, body.max_workers, body.retries,
-        ),
-    )
+    supervisor = getattr(request.app.state, "supervisor", None)
+    if supervisor is None:
+        # Kept for callers that build the app without the resident supervisor
+        # (for example a narrow unit test).  The normal server always has one.
+        return _handle(
+            lambda: service(request, db).run(
+                task_id, body.max_rounds, body.max_workers, body.retries,
+            ),
+        )
+    try:
+        run = supervisor.ensure(
+            task_id,
+            max_workers=body.max_workers,
+            max_rounds=body.max_rounds,
+            retries=body.retries,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except TaskNotRunning as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except SupervisorBusy as exc:
+        raise HTTPException(429, str(exc)) from exc
+    except ProviderUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return {"accepted": True, "run": _jsonable(run)}
 
 
 @router.post("/message", dependencies=JSON)

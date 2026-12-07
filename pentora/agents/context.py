@@ -15,6 +15,7 @@ class TaskContext:
     status: str
     company_id: int | None
     round_no: int
+    plan_quiet_mode: bool = True
     goals: list[dict] = field(default_factory=list)
     facts: list[dict] = field(default_factory=list)
     intents: list[dict] = field(default_factory=list)
@@ -113,6 +114,7 @@ def load_task_context(database, task_id):
         status=task["status"],
         company_id=task["company_id"],
         round_no=exploration["round_no"],
+        plan_quiet_mode=bool(task["plan_quiet_mode"]),
         goals=goals,
         facts=facts,
         intents=intents,

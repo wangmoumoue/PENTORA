@@ -7,6 +7,8 @@
 >
 > 本文只比较“能力与实现程度”，不比较代码质量或安全审计结论。ARTEX 是成熟的自托管平台，PENTORA 是 Python 版的可运行原型；两者目标相近，但工程阶段不同。
 
+> 聚焦“自主渗透测试 Agent 核心执行链（不含会话与任务管理）”的版本见 [CORE_AGENT_CHAIN_GAP_ANALYSIS.md](CORE_AGENT_CHAIN_GAP_ANALYSIS.md)。
+
 ---
 
 ## 1. 结论摘要
@@ -27,7 +29,7 @@ PENTORA 已经完成“执行顺序 1–10”定义的**本地授权实验原型
 
 但如果目标是 **ARTEX feature parity**，当前差距仍然很大，主要集中在：
 
-1. **真实工具链**：ARTEX 镜像内置 nmap、nuclei、httpx、katana、ffuf、dalfox、sqlmap、ripgrep、curl、Ghidra 等；PENTORA 只有 8 个基础工具。
+1. **真实工具链**：ARTEX 镜像内置 nmap、nuclei、httpx、katana、ffuf、dalfox、sqlmap、ripgrep、curl、Ghidra 等；PENTORA 有 14 个内置工具，但仍是基础工具，没有真实扫描器。
 2. **证据链**：ARTEX 有记录型 MITM 代理、浏览器扩展、流量重放、POE 验证和加密证据；PENTORA 只有证据快照 API 与 Finding 绑定。
 3. **Agent 平台**：ARTEX 有事件驱动 Engine、持久 todolist、Worker trace 检索、Agent 配置/提示词/可见性、预算与噪声治理；PENTORA 已用 LangGraph 编排 Planner/Worker 循环，但仍是请求内调度。
 4. **LLM 平台**：ARTEX 支持多 Provider、Profile 健康检查、任务级 profile chain、Worker 轮换和 token/cost 记账；PENTORA 目前实际是单 DeepSeek Provider。
@@ -54,7 +56,7 @@ PENTORA 已经完成“执行顺序 1–10”定义的**本地授权实验原型
 | ARTEX 有、PENTORA 无的表 | **40** | — |
 | PENTORA 额外表 | — | **17** |
 | Agent 相关 Go/Python 文件 | 约 180 个 Go 文件 | 约 31 个 Python 文件 |
-| 工具实现 | 33 个 tool 相关 Go 文件 + 外部扫描器 | 8 个工具适配器 |
+| 工具实现 | 33 个 tool 相关 Go 文件 + 外部扫描器 | 14 个工具适配器，无外部扫描器 |
 | 前端页面 | 约 20 个功能页 | 8 个任务内标签页 |
 | 认证 | Setup Token、JWT、密码、CSRF/CORS | 无 |
 | 测试 | 大量 Go 单元/集成测试 | 42 个 pytest |
@@ -122,17 +124,14 @@ PENTORA 已经完成“执行顺序 1–10”定义的**本地授权实验原型
 
 **PENTORA**
 
-当前 8 个工具：
+当前 14 个工具：
 
 ```text
-sha256_text
-sha256_text_process
-dns_lookup
-http_probe
-lab_inventory
-web_security_headers
-service_baseline
-lab_vulnerability_case
+sha256_text, sha256_text_process
+dns_lookup, http_probe, lab_inventory
+web_security_headers, service_baseline, lab_vulnerability_case
+list_assets, insert_assets, list_facts, record_fact
+mcp_list_tools, mcp_call
 ```
 
 其中：

@@ -41,3 +41,35 @@ AGENT_ENGINE_SCHEMA = (
     "CREATE INDEX agent_events_task ON agent_events (task_id, id DESC)",
     "CREATE INDEX agent_events_kind ON agent_events (task_id, kind, id DESC)",
 )
+
+
+AGENT_RUNTIME_SCHEMA = (
+    """
+    ALTER TABLE agent_runs
+        ADD COLUMN IF NOT EXISTS lease_owner TEXT,
+        ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS checkpoint JSONB NOT NULL DEFAULT '{}'::jsonb,
+        ADD COLUMN IF NOT EXISTS cancel_reason TEXT
+    """,
+    """
+    ALTER TABLE agent_runs DROP CONSTRAINT IF EXISTS agent_runs_state_check
+    """,
+    """
+    ALTER TABLE agent_runs ADD CONSTRAINT agent_runs_state_check CHECK (
+        state IN ('queued', 'running', 'paused', 'stopped', 'done', 'failed', 'interrupted')
+    )
+    """,
+    """
+    ALTER TABLE agent_runs DROP CONSTRAINT IF EXISTS agent_runs_max_rounds_check
+    """,
+    """
+    ALTER TABLE agent_runs ADD CONSTRAINT agent_runs_max_rounds_check CHECK (
+        max_rounds BETWEEN 1 AND 1000
+    )
+    """,
+    "ALTER TABLE agent_runs ALTER COLUMN max_rounds SET DEFAULT 100",
+    """
+    CREATE INDEX IF NOT EXISTS agent_runs_live
+    ON agent_runs (task_id) WHERE state IN ('queued', 'running')
+    """,
+)
