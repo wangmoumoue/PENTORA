@@ -1,13 +1,13 @@
-"""Persist manually managed tasks, environments and lifecycle activity."""
+"""Persist manual task records and lifecycle activity in the ARTEX schema."""
 
-import json
 import logging
 from datetime import datetime, timezone
 
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from ..graphs.asset.scope import ScopeStore
+from ..graphs.asset.scope import ScopeStore, snapshot_company_egress
+from .models import empty_metrics, rfc3339, task_dto
 
 logger = logging.getLogger(__name__)
 
@@ -15,10 +15,108 @@ TRANSITIONS = {
     "start": {"created": "running"},
     "pause": {"running": "paused"},
     "resume": {"paused": "running"},
-    "stop": {"created": "stopped", "running": "stopped", "paused": "stopped"},
+    "stop": {"created": "done", "running": "done", "paused": "done"},
 }
-DEFAULT_ENVIRONMENT = "lab"
-MAX_CONFIG_BYTES = 65536
+
+
+# Read relationship metadata with the task row. Company scope approval is resolved by governance.
+TASK_SELECT = """
+    SELECT t.*, (t.pinned_at IS NOT NULL) AS pinned,
+           category.name AS category_name,
+           ARRAY(
+               SELECT relation.source_task_id FROM task_relations relation
+               WHERE relation.task_id = t.id
+               ORDER BY relation.created_at, relation.source_task_id
+           ) AS source_task_ids,
+           ARRAY(
+               SELECT scope.company_id FROM task_scope scope
+               WHERE scope.task_id = t.id AND scope.kind = 'company'
+                 AND scope.company_id IS NOT NULL
+               ORDER BY scope.id
+           ) AS company_ids,
+           (
+               SELECT min(child.id)::text
+               FROM task_relations relation
+               JOIN tasks child ON child.id = relation.task_id AND child.deleted_at IS NULL
+               LEFT JOIN task_archives pending ON pending.task_id = child.id
+               WHERE relation.source_task_id = t.id
+                 AND (pending.id IS NULL OR pending.state NOT IN ('archive_queued', 'archiving'))
+           ) AS archive_blocked_by_task_id,
+           ARRAY(
+               SELECT chain.profile_id FROM task_llm_profiles chain
+               WHERE chain.task_id = t.id
+               ORDER BY chain.position
+           ) AS llm_profile_ids,
+           CASE
+               WHEN NOT EXISTS (
+                   SELECT 1 FROM task_llm_profiles chain WHERE chain.task_id = t.id
+               ) THEN 'default'
+               WHEN EXISTS (
+                   SELECT 1 FROM task_llm_profiles chain WHERE chain.task_id = t.id
+                   AND chain.profile_id = t.active_llm_profile_id AND chain.status = 'ready'
+               ) THEN 'ready'
+               ELSE 'chain_exhausted'
+           END AS llm_failover_state,
+           (
+               SELECT chain.last_error FROM task_llm_profiles chain
+               WHERE chain.task_id = t.id AND chain.exhausted_at IS NOT NULL
+               ORDER BY chain.exhausted_at DESC, chain.position LIMIT 1
+           ) AS llm_failover_reason
+    FROM tasks t LEFT JOIN task_categories category ON category.id = t.category_id
+"""
+
+
+TASK_METRICS_SQL = """
+    SELECT task.exploration_id,
+           COALESCE(token_metrics.input_tokens, 0) AS input_tokens,
+           COALESCE(token_metrics.output_tokens, 0) AS output_tokens,
+           COALESCE(token_metrics.cache_read_tokens, 0) AS cache_read_tokens,
+           COALESCE(token_metrics.cache_write_tokens, 0) AS cache_write_tokens,
+           COALESCE(latest_activity.created_at, 0) AS last_activity_unix,
+           COALESCE(goal_metrics.total, 0) AS goals_total,
+           COALESCE(goal_metrics.met, 0) AS goals_met,
+           COALESCE(intent_metrics.running, 0) AS in_flight,
+           COALESCE(finding_metrics.critical, 0) AS critical,
+           COALESCE(finding_metrics.high, 0) AS high,
+           COALESCE(finding_metrics.medium, 0) AS medium,
+           COALESCE(finding_metrics.low, 0) AS low
+    FROM tasks task
+    LEFT JOIN LATERAL (
+        SELECT SUM(input_tokens) AS input_tokens,
+               SUM(output_tokens) AS output_tokens,
+               SUM(cache_read_tokens) AS cache_read_tokens,
+               SUM(cache_write_tokens) AS cache_write_tokens
+        FROM activity
+        WHERE exploration_id = task.exploration_id AND kind = 'result'
+    ) token_metrics ON true
+    LEFT JOIN LATERAL (
+        SELECT EXTRACT(EPOCH FROM activity.created_at)::bigint AS created_at
+        FROM activity
+        WHERE activity.exploration_id = task.exploration_id
+        ORDER BY activity.created_at DESC
+        LIMIT 1
+    ) latest_activity ON true
+    LEFT JOIN LATERAL (
+        SELECT COUNT(*) AS total,
+               COUNT(*) FILTER (WHERE state = 'met') AS met
+        FROM exploration_nodes
+        WHERE exploration_id = task.exploration_id AND kind = 'goal'
+    ) goal_metrics ON true
+    LEFT JOIN LATERAL (
+        SELECT COUNT(*) AS running
+        FROM exploration_nodes
+        WHERE exploration_id = task.exploration_id AND kind = 'intent' AND state = 'running'
+    ) intent_metrics ON true
+    LEFT JOIN LATERAL (
+        SELECT COUNT(*) FILTER (WHERE severity = 'critical') AS critical,
+               COUNT(*) FILTER (WHERE severity = 'high') AS high,
+               COUNT(*) FILTER (WHERE severity = 'medium') AS medium,
+               COUNT(*) FILTER (WHERE severity = 'low') AS low
+        FROM findings
+        WHERE task_id = task.id
+    ) finding_metrics ON true
+    WHERE task.deleted_at IS NULL
+"""
 
 
 class TaskNotFound(Exception):
@@ -33,31 +131,13 @@ def utc_now():
     return datetime.now(timezone.utc)
 
 
-def validate_environment(environment, config):
-    if not isinstance(environment, str):
-        raise ValueError("environment must be a string")
-    environment = environment.strip()
-    if not environment or len(environment) > 100 or "\x00" in environment:
-        raise ValueError("environment must be 1-100 characters without NUL")
-    environment.encode("utf-8")
-    if not isinstance(config, dict):
-        raise ValueError("environment_config must be a JSON object")
-    try:
-        encoded = json.dumps(config, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    except (TypeError, ValueError) as exc:
-        raise ValueError("environment_config must be JSON serializable") from exc
-    if len(encoded) > MAX_CONFIG_BYTES:
-        raise ValueError(f"environment_config exceeds {MAX_CONFIG_BYTES} bytes")
-    return environment, config
-
-
 class TaskService:
     def __init__(self, database):
         self.database = database
 
     def create(self, data):
         fields = {}
-        for key, limit in (("name", 200), ("description", 4000), ("goal", 4000), ("scope", 4000)):
+        for key, limit in (("name", 200), ("description", 4000), ("goal", 4000)):
             value = data.get(key, "" if key in ("description", "name") else None)
             if not isinstance(value, str) or len(value.strip()) > limit:
                 raise ValueError(f"{key} must be a string of at most {limit} characters")
@@ -65,11 +145,8 @@ class TaskService:
             if "\x00" in fields[key]:
                 raise ValueError(f"{key} cannot contain a NUL character")
             fields[key].encode("utf-8")
-            if key in ("goal", "scope") and not fields[key]:
+            if key == "goal" and not fields[key]:
                 raise ValueError(f"{key} is required")
-        environment, config = validate_environment(
-            data.get("environment", DEFAULT_ENVIRONMENT), data.get("environment_config", {})
-        )
         category_id = data.get("category_id")
         company_id = data.get("company_id")
         timeout_seconds = data.get("timeout_seconds", 0)
@@ -78,6 +155,25 @@ class TaskService:
         coverage_enabled = bool(data.get("coverage_enabled", True))
         target_gate = bool(data.get("target_gate", False))
         parent_ref = data.get("parent_ref")
+        source_task_ids = []
+        for raw in data.get("source_task_ids") or []:
+            try:
+                source_id = int(str(raw).strip())
+            except (TypeError, ValueError) as exc:
+                raise ValueError("invalid source task id") from exc
+            if source_id <= 0 or source_id in source_task_ids:
+                raise ValueError("invalid or duplicate source task id")
+            source_task_ids.append(source_id)
+        company_ids = []
+        for raw in data.get("company_ids") or []:
+            try:
+                linked_id = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("invalid company id") from exc
+            if linked_id <= 0:
+                raise ValueError("invalid company id")
+            if linked_id not in company_ids:
+                company_ids.append(linked_id)
 
         with self.database.connect() as conn:
             if category_id is not None and conn.execute(
@@ -88,6 +184,27 @@ class TaskService:
                 "SELECT 1 FROM companies WHERE id = %s", (company_id,),
             ).fetchone() is None:
                 raise ValueError("company not found")
+            if source_task_ids:
+                found = {
+                    row["id"] for row in conn.execute(
+                        "SELECT id FROM tasks WHERE id = ANY(%s) AND deleted_at IS NULL",
+                        (source_task_ids,),
+                    )
+                }
+                missing = [value for value in source_task_ids if value not in found]
+                if missing:
+                    raise ValueError(f"source task #{missing[0]} not found")
+            if company_ids:
+                found = {
+                    row["id"] for row in conn.execute(
+                        "SELECT id FROM companies WHERE id = ANY(%s)", (company_ids,),
+                    )
+                }
+                missing = [value for value in company_ids if value not in found]
+                if missing:
+                    raise ValueError(f"company #{missing[0]} not found")
+            if not fields["description"]:
+                fields["description"] = "Unnamed task"
             now = utc_now()
             exploration_id = conn.execute(
                 """
@@ -112,12 +229,12 @@ class TaskService:
             task_id = conn.execute(
                 """
                 INSERT INTO tasks (
-                    name, description, goal, scope, status, exploration_id,
+                    name, description, goal, status, exploration_id,
                     category_id, company_id, timeout_seconds, plan_heartbeat_seconds,
                     plan_quiet_mode, coverage_enabled, target_gate, parent_ref,
                     created_at, updated_at
                 ) VALUES (
-                    %(name)s, %(description)s, %(goal)s, %(scope)s, 'created',
+                    %(name)s, %(description)s, %(goal)s, 'created',
                     %(exploration_id)s, %(category_id)s, %(company_id)s,
                     %(timeout_seconds)s, %(plan_heartbeat_seconds)s,
                     %(plan_quiet_mode)s, %(coverage_enabled)s, %(target_gate)s,
@@ -139,12 +256,23 @@ class TaskService:
                     "parent_ref": parent_ref,
                 },
             ).fetchone()["id"]
-            conn.execute(
-                """
-                UPDATE task_environments SET environment = %s, config = %s WHERE task_id = %s
-                """, (environment, Jsonb(config), task_id),
-            )
-            self.record_activity(conn, task_id, "create", None, "created", now)
+            for source_id in source_task_ids:
+                conn.execute(
+                    "INSERT INTO task_relations(task_id, source_task_id) VALUES (%s, %s)",
+                    (task_id, source_id),
+                )
+            for linked_id in company_ids:
+                conn.execute(
+                    """
+                    INSERT INTO task_scope(task_id, kind, company_id, source, reason, approved_by_operator)
+                    VALUES (%s, 'company', %s, 'manual',
+                            'associated with company at task creation', true)
+                    ON CONFLICT DO NOTHING
+                    """, (task_id, linked_id),
+                )
+            for linked_id in company_ids:
+                snapshot_company_egress(conn, task_id, linked_id)
+            self.record_activity(conn, exploration_id, "create", None, "created", now)
             task = self.read_task(conn, task_id)
         logger.info(
             "task lifecycle", extra={"task_id": task_id, "action": "create", "status": "created"},
@@ -154,13 +282,58 @@ class TaskService:
     def list(self, after_id, limit):
         with self.database.connect() as conn:
             rows = conn.execute(
-                """
-                SELECT t.*, e.environment, e.config AS environment_config
-                FROM tasks t LEFT JOIN task_environments e ON e.task_id = t.id
-                WHERE t.id > %s ORDER BY t.id LIMIT %s
-                """, (after_id, limit),
+                TASK_SELECT + "WHERE t.id > %s AND t.deleted_at IS NULL ORDER BY t.id LIMIT %s",
+                (after_id, limit),
             )
             return rows.fetchall()
+
+    @staticmethod
+    def _metrics_all(conn):
+        return {row["exploration_id"]: row for row in conn.execute(TASK_METRICS_SQL)}
+
+    @staticmethod
+    def _metrics(conn, exploration_id):
+        row = conn.execute(
+            TASK_METRICS_SQL + " AND task.exploration_id = %s", (exploration_id,),
+        ).fetchone()
+        return row or empty_metrics()
+
+    def list_dtos(self, company_id=None):
+        with self.database.connect() as conn:
+            rows = conn.execute(
+                TASK_SELECT
+                + """
+                WHERE t.deleted_at IS NULL
+                ORDER BY (t.pinned_at IS NOT NULL) DESC, t.pinned_at DESC NULLS LAST, t.id DESC
+                """
+            ).fetchall()
+            metrics = self._metrics_all(conn)
+        dtos = []
+        for row in rows:
+            if company_id is not None and company_id not in (row["company_ids"] or []):
+                continue
+            dtos.append(task_dto(row, metrics.get(row["exploration_id"], empty_metrics())))
+        return dtos
+
+    def dto(self, task, *, include_planning=False, include_metrics=True):
+        with self.database.connect() as conn:
+            metrics = self._metrics(conn, task["exploration_id"]) if include_metrics else empty_metrics()
+            planning = None
+            if include_planning:
+                row = conn.execute(
+                    """
+                    SELECT state, reason, failures, next_check_at
+                    FROM planner_progress WHERE exploration_id = %s
+                    """, (task["exploration_id"],),
+                ).fetchone()
+                if row is not None:
+                    planning = {
+                        "state": row["state"],
+                        "reason": row["reason"],
+                        "failures": row["failures"],
+                        "next_check_at": rfc3339(row["next_check_at"]) if row["next_check_at"] else None,
+                    }
+        return task_dto(task, metrics, planning)
 
     def get(self, task_id):
         with self.database.connect() as conn:
@@ -170,7 +343,8 @@ class TaskService:
         if not isinstance(action, str) or action not in TRANSITIONS:
             raise ValueError("action must be start, pause, resume or stop")
         with self.database.connect() as conn:
-            current = self.read_task(conn, task_id, lock=True)["status"]
+            task = self.read_task(conn, task_id, lock=True)
+            current = task["status"]
             status = TRANSITIONS[action].get(current)
             if status is None:
                 raise InvalidTransition(f"cannot {action} a {current} task")
@@ -188,12 +362,14 @@ class TaskService:
                         WHEN %(action)s = 'resume' AND deadline_at IS NOT NULL AND paused_at IS NOT NULL
                             THEN deadline_at + (%(now)s - paused_at)
                         ELSE deadline_at END,
-                    completed_at = CASE WHEN %(status)s = 'stopped' THEN %(now)s ELSE completed_at END
+                    completed_at = CASE WHEN %(action)s = 'stop' THEN %(now)s ELSE completed_at END,
+                    end_reason = CASE WHEN %(action)s = 'stop' THEN 'operator_stop' ELSE '' END,
+                    queued = false, queued_at = NULL, queue_mode = ''
                 WHERE id = %(task_id)s
                 """,
                 {"status": status, "action": action, "now": now, "task_id": task_id},
             )
-            self.record_activity(conn, task_id, action, current, status, now)
+            self.record_activity(conn, task["exploration_id"], action, current, status, now)
             task = self.read_task(conn, task_id)
         logger.info(
             "task lifecycle",
@@ -203,18 +379,25 @@ class TaskService:
 
     def activity(self, task_id, after_id, limit):
         with self.database.connect() as conn:
-            self.read_task(conn, task_id)
-            rows = conn.execute(
-                "SELECT * FROM task_activity WHERE task_id = %s AND id > %s ORDER BY id LIMIT %s",
-                (task_id, after_id, limit),
-            )
-            return rows.fetchall()
+            task = self.read_task(conn, task_id)
+            return conn.execute(
+                """
+                SELECT id, %s::bigint AS task_id, metadata->>'action' AS action,
+                       metadata->>'previous_status' AS previous_status,
+                       metadata->>'status' AS status, created_at
+                FROM activity WHERE exploration_id = %s AND kind = 'task_lifecycle' AND id > %s
+                ORDER BY id LIMIT %s
+                """, (task_id, task["exploration_id"], after_id, limit),
+            ).fetchall()
 
     def update(self, task_id, data):
         allowed = {"name", "category_id", "pinned", "plan_quiet_mode", "target_gate"}
         unknown = set(data) - allowed
         if unknown:
             raise ValueError(f"unsupported task fields: {', '.join(sorted(unknown))}")
+        for key in ("pinned", "plan_quiet_mode", "target_gate"):
+            if key in data and not isinstance(data[key], bool):
+                raise ValueError(f"{key} must be a boolean")
         if "name" in data:
             name = data["name"]
             if not isinstance(name, str) or len(name.strip()) > 200 or "\x00" in name:
@@ -248,38 +431,20 @@ class TaskService:
     def delete(self, task_id):
         with self.database.connect() as conn:
             task = self.read_task(conn, task_id, lock=True)
-            conn.execute("DELETE FROM task_activity WHERE task_id = %s", (task_id,))
+            conn.execute(
+                "UPDATE assets SET task_ids = array_remove(task_ids, %s) WHERE %s = ANY(task_ids)",
+                (task_id, task_id),
+            )
             conn.execute("DELETE FROM tasks WHERE id = %s", (task_id,))
             conn.execute("DELETE FROM explorations WHERE id = %s", (task["exploration_id"],))
         logger.info(
             "task deleted", extra={"task_id": task_id, "action": "delete"},
         )
 
-    def get_environment(self, task_id):
-        with self.database.connect() as conn:
-            self.read_task(conn, task_id)
-            return self.read_environment(conn, task_id)
-
-    def update_environment(self, task_id, environment, config):
-        environment, config = validate_environment(environment, config)
-        with self.database.connect() as conn:
-            self.read_task(conn, task_id, lock=True)
-            row = conn.execute(
-                """
-                UPDATE task_environments SET environment = %s, config = %s
-                WHERE task_id = %s
-                RETURNING task_id, environment, config, created_at, updated_at
-                """, (environment, Jsonb(config), task_id),
-            ).fetchone()
-        logger.info(
-            "task environment updated",
-            extra={"task_id": task_id, "action": "update_environment", "environment": environment},
-        )
-        return row
-
     def context(self, task_id):
-        """One request with the task, environment, scope, constraints and status."""
+        """Read the task record, scope, constraints and asset counts in one snapshot."""
         with self.database.connect() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             task = self.read_task(conn, task_id)
             scope = conn.execute(
                 "SELECT * FROM task_scope WHERE task_id = %s ORDER BY id", (task_id,),
@@ -311,10 +476,6 @@ class TaskService:
         presented_company_scope = [ScopeStore.present(dict(row)) for row in company_scope]
         return {
             "task": task,
-            "environment": {
-                "environment": task["environment"],
-                "config": task["environment_config"],
-            },
             "scope": presented_scope,
             "company_scope": presented_company_scope,
             "constraints": constraints,
@@ -323,21 +484,8 @@ class TaskService:
         }
 
     @staticmethod
-    def read_environment(conn, task_id):
-        return conn.execute(
-            """
-            SELECT task_id, environment, config, created_at, updated_at
-            FROM task_environments WHERE task_id = %s
-            """, (task_id,),
-        ).fetchone()
-
-    @staticmethod
     def read_task(conn, task_id, *, lock=False):
-        query = """
-            SELECT t.*, e.environment, e.config AS environment_config
-            FROM tasks t LEFT JOIN task_environments e ON e.task_id = t.id
-            WHERE t.id = %s
-        """
+        query = TASK_SELECT + "WHERE t.id = %s AND t.deleted_at IS NULL"
         if lock:
             query += " FOR UPDATE OF t"
         row = conn.execute(query, (task_id,)).fetchone()
@@ -346,11 +494,16 @@ class TaskService:
         return row
 
     @staticmethod
-    def record_activity(conn, task_id, action, previous, status, now):
+    def record_activity(conn, exploration_id, action, previous, status, now):
         conn.execute(
             """
-            INSERT INTO task_activity (task_id, action, previous_status, status, created_at)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO activity (exploration_id, kind, summary, metadata, created_at)
+            VALUES (%s, 'task_lifecycle', %s, %s, %s)
             """,
-            (task_id, action, previous, status, now),
+            (
+                exploration_id,
+                f"Task {action}: {status}",
+                Jsonb({"action": action, "previous_status": previous, "status": status}),
+                now,
+            ),
         )

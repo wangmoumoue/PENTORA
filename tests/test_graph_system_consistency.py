@@ -88,13 +88,11 @@ def test_graph_operations_remain_consistent_after_postgres_restart(standalone_ar
             "SELECT version, name, checksum, applied_at FROM schema_migrations ORDER BY version",
         ).fetchall()
         started_at = conn.execute("SELECT pg_postmaster_start_time() AS ts").fetchone()["ts"]
-        exp_id = conn.execute("INSERT INTO explorations(goal) VALUES ('inventory review') RETURNING id").fetchone()["id"]
-        task_id = conn.execute(
-            "INSERT INTO tasks(description,goal,exploration_id) VALUES ('inventory','review',%s) RETURNING id",
-            (exp_id,),
-        ).fetchone()["id"]
-    url = f"/api/tasks/{task_id}/exploration"
     with TestClient(create_app(settings), base_url="http://localhost") as client:
+        task_response = client.post("/api/tasks", json={"goal": "inventory review", "description": "inventory"})
+        assert task_response.status_code == 201, task_response.text
+        task_id = task_response.json()["id"]
+        url = f"/api/tasks/{task_id}/exploration"
         registrations = concurrent_requests(8, lambda: client.post("/api/assets", json={"assets": [
             {"type": "root_domain", "domain": "inventory.example.org"},
         ]}))
@@ -103,20 +101,20 @@ def test_graph_operations_remain_consistent_after_postgres_restart(standalone_ar
         assert len(asset_ids) == 1
         asset_id = asset_ids.pop()
 
-        goal = client.post(f"{url}/nodes", json={"kind": "goal", "state": "open", "summary": "inventory review"})
+        goal = client.post(f"{url}/nodes", json={"kind": "goal", "state": "open", "payload": {"summary": "inventory review"}})
         fact = client.post(f"{url}/nodes", json={
-            "kind": "fact", "state": "confirmed", "summary": "inventory entry", "anchor_asset_ids": [asset_id],
+            "kind": "fact", "state": "confirmed", "payload": {"summary": "inventory entry"}, "anchor_asset_ids": [asset_id],
         })
         assert goal.status_code == fact.status_code == 201
         goal_id, fact_id = goal.json()["id"], fact.json()["id"]
         before = client.get(f"{url}/graph").json()
 
-        failed_update = client.put(f"{url}/nodes/{fact_id}", json={
-            "kind": "fact", "state": "dismissed", "summary": "must roll back",
+        failed_update = client.patch(f"{url}/nodes/{fact_id}", json={
+            "state": "dismissed", "payload": {"summary": "must roll back"},
             "anchor_asset_ids": [asset_id, 2**63 - 1],
         })
         failed_insert = client.post(f"{url}/nodes", json={
-            "kind": "fact", "state": "confirmed", "summary": "must roll back",
+            "kind": "fact", "state": "confirmed", "payload": {"summary": "must roll back"},
             "anchor_asset_ids": [asset_id, 2**63 - 1],
         })
         assert failed_update.status_code == failed_insert.status_code == 404
@@ -140,6 +138,10 @@ def test_graph_operations_remain_consistent_after_postgres_restart(standalone_ar
             "task_linked": False, "node_count": 2, "covered": True,
         }]
 
+        refs_url = f"/api/tasks/{task_id}/asset-refs"
+        refs = client.get(refs_url, params={"asset_id": asset_id}).json()
+        assert [fact["id"] for fact in refs["facts"]] == [fact_id]
+
     restart()
     with database.connect() as conn:
         assert conn.execute("SELECT pg_postmaster_start_time() AS ts").fetchone()["ts"] != started_at
@@ -149,6 +151,8 @@ def test_graph_operations_remain_consistent_after_postgres_restart(standalone_ar
         assert restored_graph.status_code == restored_coverage.status_code == 200
         assert restored_graph.json() == graph
         assert restored_coverage.json() == coverage
+        restored_refs = client.get(refs_url, params={"asset_id": asset_id})
+        assert restored_refs.status_code == 200 and restored_refs.json() == refs
         restored_assets = client.get("/api/assets", params={"dsl": "domain==inventory.example.org"}).json()
         assert restored_assets["total"] == 1 and restored_assets["assets"][0]["id"] == asset_id
     with database.connect() as conn:

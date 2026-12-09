@@ -68,7 +68,7 @@ def test_authorized_target_import_and_scope_check(client):
     )
     assert response.status_code == 200, response.text
     rows = response.json()["targets"]
-    assert [row["kind"] for row in rows] == ["domain", "cidr", "url"]
+    assert [row["kind"] for row in rows] == ["domain", "cidr", "subdomain"]
     assert rows[0]["value"] == "localhost"
 
     checked = client.post(

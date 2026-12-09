@@ -17,7 +17,6 @@ STATES_BY_KIND = {
     "digest": {"active", "superseded"},
 }
 EdgeKind = Literal["derived_from", "proves", "covers", "spawns", "yields"]
-IntentState = Literal["open", "running", "paused", "done", "blocked", "exhausted", "stopped", "deleted"]
 NodeState = Literal[
     "open", "met", "abandoned", "running", "paused", "done", "blocked", "exhausted",
     "stopped", "deleted", "confirmed", "dismissed", "origin", "active", "consumed",
@@ -70,6 +69,21 @@ class AnchorRecord(BaseModel):
     asset_id: int
 
 
+class AssetNodeReference(BaseModel):
+    id: int
+    kind: Literal["intent", "fact", "finding"]
+    state: NodeState
+    summary: str
+    source_task_id: str | None = None
+    inherited: Literal[True] | None = None
+
+
+class AssetNodeReferences(BaseModel):
+    intents: list[AssetNodeReference]
+    facts: list[AssetNodeReference]
+    findings: list[AssetNodeReference]
+
+
 class GraphAnchor(AnchorRecord):
     type: str
     identifier: str
@@ -89,24 +103,37 @@ class ExplorationStatus(RequestBody):
 class NodeWrite(RequestBody):
     kind: NodeKind
     state: NodeState
-    summary: Label
-    detail: Description = ""
-
+    payload: dict = Field(default_factory=dict)
     priority: Annotated[int, Field(ge=-(2**31), le=2**31 - 1)] = 0
     origin: Label | None = None
-    owner: Label | None = None
-    blocked_reason: Description | None = None
-    delete_reason: Description | None = None
-    tool_key: Label | None = None
-    arguments: dict = Field(default_factory=dict)
     anchor_asset_ids: Annotated[list[PositiveID], Field(max_length=100)] = Field(default_factory=list)
-    depends_on: Annotated[list[PositiveID], Field(max_length=50)] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_state(self):
         if self.state not in STATES_BY_KIND[self.kind]:
             raise ValueError("state is incompatible with node kind")
         return self
+
+
+class NodePatch(RequestBody):
+    state: NodeState | None = None
+    payload: dict | None = None
+    anchor_asset_ids: Annotated[list[PositiveID], Field(max_length=100)] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def reject_explicit_null(self):
+        for field in ("state", "payload"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
+        return self
+
+
+class GoalWrite(RequestBody):
+    text: Annotated[Description, Field(min_length=1)]
+    vulnclass: Description = ""
+
+    def payload(self):
+        return {"text": self.text, **({"vulnclass": self.vulnclass} if self.vulnclass else {})}
 
 
 class EdgeWrite(RequestBody):
@@ -131,42 +158,3 @@ class ActivityWrite(RequestBody):
     node_id: PositiveID | None = None
     summary: Label
     detail: Description = ""
-
-
-class IntentWrite(RequestBody):
-    summary: Label
-    detail: Description = ""
-    state: IntentState = "open"
-    origin: Label | None = None
-    priority: Annotated[int, Field(ge=-(2**31), le=2**31 - 1)] = 0
-    tool_key: Label | None = None
-    arguments: dict = Field(default_factory=dict)
-    goal_node_id: PositiveID | None = None
-    anchor_asset_ids: Annotated[list[PositiveID], Field(max_length=100)] = Field(default_factory=list)
-    depends_on: Annotated[list[PositiveID], Field(max_length=50)] = Field(default_factory=list)
-
-
-class IntentClaim(RequestBody):
-    owner: Label
-
-
-class IntentHeartbeat(RequestBody):
-    token: Label
-
-
-class IntentSettle(RequestBody):
-    token: Label
-    state: IntentState
-    reason: Description = ""
-
-
-class IntentUpdate(RequestBody):
-    state: IntentState | None = None
-    summary: Label | None = None
-    detail: Description | None = None
-    priority: Annotated[int, Field(ge=-(2**31), le=2**31 - 1)] | None = None
-    blocked_reason: Description | None = None
-    delete_reason: Description | None = None
-    tool_key: Label | None = None
-    arguments: dict | None = None
-    depends_on: Annotated[list[PositiveID] | None, Field(max_length=50)] = None

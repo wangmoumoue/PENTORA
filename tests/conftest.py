@@ -74,14 +74,7 @@ def create_company(client, name=None):
 
 
 @pytest.fixture
-def artex_task(client, database_dsn):
-    """Seed a task for graph API tests independently of the legacy task API."""
-    with psycopg.connect(database_dsn) as conn:
-        exploration_id = conn.execute(
-            "INSERT INTO explorations(goal) VALUES ('graph API fixture') RETURNING id",
-        ).fetchone()[0]
-        task_id = conn.execute(
-            "INSERT INTO tasks(description, goal, exploration_id) VALUES ('','graph API fixture',%s) RETURNING id",
-            (exploration_id,),
-        ).fetchone()[0]
-    return {"id": task_id}
+def artex_task(client):
+    response = client.post("/api/tasks", json={"name": "Graph API fixture", "goal": "review inventory"})
+    assert response.status_code == 201, response.text
+    return response.json()

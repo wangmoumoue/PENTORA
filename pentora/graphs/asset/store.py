@@ -4,8 +4,8 @@ from ipaddress import ip_address
 
 from psycopg import sql
 
-from .models import AssetWrite
 from .attribution import resolve_asset_company
+from .models import AssetWrite
 
 
 # The conflict targets match the partial unique indexes in the ARTEX schema.
@@ -27,12 +27,12 @@ UPSERT_RULES = {
     ("service", "http"): (
         "(url) WHERE type = 'service' AND service_type = 'http'",
         ("ip", "c_segment", "status_code", "content_length", "page_title", "favicon_mmh3"),
-        ("technologies", "auth"),
+        ("technologies",),
     ),
     ("service", "other"): (
         "(COALESCE(domain,''), COALESCE(ip,''), port, service_name) "
         "WHERE type = 'service' AND service_type = 'other'",
-        ("domain", "ip", "c_segment"), ("auth",),
+        ("domain", "ip", "c_segment"), (),
     ),
     ("endpoint", None): (
         "(url, method) WHERE type = 'endpoint'", ("ip", "c_segment"), (),
@@ -40,14 +40,27 @@ UPSERT_RULES = {
 }
 
 MERGE_FIELDS = {
+    "root_domain": ("extra = assets.extra || EXCLUDED.extra",),
+    "service": (
+        """auth = ARRAY(
+            SELECT DISTINCT ON (item::text) item
+            FROM unnest(assets.auth || EXCLUDED.auth) AS item
+            ORDER BY item::text
+        )""",
+    ),
     "subdomain": ("extra = assets.extra || EXCLUDED.extra",),
     "ip": (
         "c_segment = COALESCE(assets.c_segment, EXCLUDED.c_segment)",
         """open_ports = ARRAY(
-            SELECT DISTINCT ON ((item->>'port')::int) item
-            FROM unnest(assets.open_ports || EXCLUDED.open_ports) AS item
-            ORDER BY (item->>'port')::int,
-                     CASE WHEN COALESCE(item->>'service', '') <> '' THEN 0 ELSE 1 END
+            SELECT DISTINCT ON (port) jsonb_set(item, '{port}', to_jsonb(port))
+            FROM (
+                SELECT item, ordinal, CASE WHEN item->>'port' ~ '^[0-9]{1,5}$'
+                    THEN (item->>'port')::int END AS port
+                FROM unnest(assets.open_ports || EXCLUDED.open_ports)
+                    WITH ORDINALITY AS entry(item, ordinal)
+            ) AS ports
+            WHERE port BETWEEN 1 AND 65535
+            ORDER BY port, COALESCE(item->>'service', '') = '', ordinal
         )""",
     ),
     "endpoint": (
@@ -58,6 +71,14 @@ MERGE_FIELDS = {
         )""",
     ),
 }
+
+
+def is_ip_literal(value):
+    try:
+        ip_address(value)
+    except ValueError:
+        return False
+    return True
 
 
 class AssetStore:
@@ -99,10 +120,11 @@ class AssetStore:
         ).fetchone()
 
     @staticmethod
-    def ensure_root(conn, body, company_id, company_source, task_id=None):
+    def ensure_root(conn, body, task_id=None):
         if body.type not in ("subdomain", "service", "endpoint") or not body.root_domain:
             return None
         root = AssetWrite(type="root_domain", domain=body.root_domain)
+        company_id, company_source = resolve_asset_company(conn, root)
         row = AssetStore.upsert(conn, root, company_id=company_id, company_source=company_source)
         if task_id is not None:
             AssetStore.link_task(
@@ -132,11 +154,12 @@ class AssetStore:
                 body.ip = addresses[0]
                 body.c_segment = AssetWrite(type="ip", ip=body.ip).c_segment
         row = AssetStore.upsert(conn, body, company_id=company_id, company_source=company_source)
-        AssetStore.ensure_root(conn, body, company_id, company_source, task_id=task_id)
+        AssetStore.ensure_root(conn, body, task_id=task_id)
         if body.type in ("service", "endpoint") and body.domain and body.domain != body.root_domain:
-            if ":" not in body.domain:
+            if not is_ip_literal(body.domain):
                 host = AssetWrite(type="subdomain", domain=body.domain)
-                host_row = AssetStore.upsert(conn, host, company_id=company_id, company_source=company_source)
+                owner, source = resolve_asset_company(conn, host)
+                host_row = AssetStore.upsert(conn, host, company_id=owner, company_source=source)
                 if task_id is not None:
                     AssetStore.link_task(conn, task_id, host_row["id"], source="system")
         if task_id is not None:
@@ -152,8 +175,51 @@ class AssetStore:
         else:
             company_id, source = resolve_asset_company(conn, body, task_company_id=task_company_id)
         row = AssetStore.upsert(conn, body, company_id=company_id, company_source=source)
-        AssetStore.ensure_root(conn, body, company_id, source, task_id=task_id)
+        AssetStore.ensure_root(conn, body, task_id=task_id)
         return row
+
+    @staticmethod
+    def intent_assets(conn, task_id):
+        return conn.execute(
+            """
+            WITH context AS (
+                SELECT id AS task_id, exploration_id, false AS inherited
+                FROM tasks WHERE id = %(task_id)s AND deleted_at IS NULL
+                UNION ALL
+                SELECT source.id, source.exploration_id, true
+                FROM task_relations relation
+                JOIN tasks source ON source.id = relation.source_task_id AND source.deleted_at IS NULL
+                WHERE relation.task_id = %(task_id)s
+            )
+            SELECT intent.id AS intent_id, asset.id AS asset_id, asset.type,
+                   CASE asset.type
+                     WHEN 'root_domain' THEN COALESCE(asset.domain, '')
+                     WHEN 'subdomain' THEN COALESCE(asset.domain, '')
+                     WHEN 'ip' THEN COALESCE(asset.ip, '')
+                     WHEN 'app' THEN COALESCE(asset.app_name, '')
+                     WHEN 'service' THEN COALESCE(
+                         NULLIF(asset.url, ''),
+                         NULLIF(concat_ws(':', COALESCE(NULLIF(asset.domain, ''), NULLIF(asset.ip, '')),
+                                         asset.port::text), ''),
+                         NULLIF(asset.service_name, ''), '#' || asset.id::text
+                     )
+                     WHEN 'endpoint' THEN COALESCE(NULLIF(asset.url, ''), '#' || asset.id::text)
+                     ELSE '#' || asset.id::text
+                   END AS label,
+                   COALESCE(link.source, 'anchor') AS source,
+                   COALESCE(NULLIF(link.source_summary, ''),
+                            'intent anchored this asset on the blackboard') AS source_summary,
+                   link.source_node_id, context.task_id AS source_task_id, context.inherited
+            FROM context
+            JOIN exploration_nodes intent ON intent.exploration_id = context.exploration_id
+                                         AND intent.kind = 'intent'
+            JOIN exploration_anchors anchor ON anchor.node_id = intent.id
+            JOIN assets asset ON asset.id = anchor.asset_id
+            LEFT JOIN task_asset_links link ON link.task_id = context.task_id AND link.asset_id = asset.id
+            WHERE NOT context.inherited OR intent.state IN ('done', 'blocked', 'exhausted', 'stopped')
+            ORDER BY context.inherited, intent.id DESC, asset.id
+            """, {"task_id": task_id},
+        ).fetchall()
 
     @staticmethod
     def link_task(conn, task_id, asset_id, *, source, summary="", source_node_id=None):

@@ -5,6 +5,9 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import Field, ValidationError
 
+from ipaddress import ip_address
+from urllib.parse import urlsplit
+
 from ..api import DB, ResourceID, require_json
 from ..graphs.asset.models import ScopeWrite
 from ..graphs.asset.scope import ScopeStore
@@ -34,11 +37,27 @@ def import_targets(task_id: ResourceID, body: TargetImport, db: DB):
         for raw in body.targets:
             try:
                 target = parse_target(raw)
-                kind = "domain" if target.kind == "domain" else target.kind
-                scope = ScopeWrite(kind=kind, value=target.value, reason=body.reason)
+                if target.kind == "url":
+                    host = urlsplit(target.value).hostname
+                    if host is None:
+                        raise ValueError("url has no hostname")
+                    try:
+                        ip_address(host)
+                    except ValueError:
+                        kind, value = "subdomain", host
+                    else:
+                        kind, value = "ip", host
+                elif target.kind == "domain":
+                    kind, value = "root_domain", target.value
+                else:
+                    kind, value = target.kind, target.value
+                scope = ScopeWrite(kind=kind, value=value, reason=body.reason)
             except (ValueError, ValidationError) as exc:
                 raise HTTPException(422, f"invalid target {raw!r}") from exc
-            rows.append(ScopeStore.present(store.save_in(conn, task_id, scope, source=body.source)))
+            rows.append(ScopeStore.present(store.save_in(
+                conn, task_id, scope, source=body.source,
+                approved_by_operator=body.source == "manual",
+            )))
     return {"task_id": task_id, "count": len(rows), "targets": rows}
 
 

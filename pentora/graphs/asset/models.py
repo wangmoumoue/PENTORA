@@ -17,7 +17,7 @@ from ..common import Description, Label, PositiveID, RequestBody, database_text
 AssetType = Literal[
     "root_domain", "subdomain", "ip", "app", "service", "endpoint",
 ]
-ScopeKind = Literal["domain", "ip", "cidr", "url", "icp", "keyword"]
+ScopeKind = Literal["domain", "root_domain", "subdomain", "ip", "cidr", "url", "icp", "keyword"]
 
 _UNSET = object()
 
@@ -164,6 +164,27 @@ class AssetRecord(RequestBody):
         return cls.model_validate(data).model_dump(mode="json", exclude_none=True)
 
 
+class IntentAssetRecord(RequestBody):
+    intent_id: int
+    asset_id: int
+    type: AssetType
+    label: str
+    source: str
+    source_summary: str
+    source_node_id: int | None = None
+    source_task_id: int
+    inherited: bool
+
+
+class IntentAssetsResponse(RequestBody):
+    assets: list[IntentAssetRecord]
+
+
+class OpenPortWrite(RequestBody):
+    port: Annotated[int, Field(strict=True, ge=1, le=65535)]
+    service: Description = ""
+
+
 class AssetDetails(RequestBody):
     domain: Domain | None = None
     root_domain: Domain | None = None
@@ -172,7 +193,7 @@ class AssetDetails(RequestBody):
     port: Annotated[int, Field(ge=1, le=65535)] | None = None
     icp: Label | None = None
     favicon_mmh3: Label | None = None
-    open_ports: Annotated[list[dict], Field(max_length=100)] = Field(default_factory=list)
+    open_ports: Annotated[list[OpenPortWrite], Field(max_length=100)] = Field(default_factory=list)
     auth: Annotated[list[dict], Field(max_length=100)] = Field(default_factory=list)
     params: Annotated[list[dict], Field(max_length=100)] = Field(default_factory=list)
     extra: dict = Field(default_factory=dict)
@@ -292,7 +313,9 @@ class AssetWrite(AssetDetails):
                 values[key] = []
         if values.get("last_seen") is None:
             values.pop("last_seen", None)
-        for key in ("open_ports", "auth", "params"):
+        if "open_ports" in values:
+            values["open_ports"] = [Jsonb(port.model_dump()) for port in self.open_ports]
+        for key in ("auth", "params"):
             if key in values:
                 values[key] = [Jsonb(item) for item in values[key]]
         if "extra" in values:
@@ -306,7 +329,7 @@ class AssetBatch(RequestBody):
 
 
 class AssetDelete(RequestBody):
-    ids: Annotated[list[PositiveID], Field(min_length=1, max_length=500)]
+    ids: Annotated[list[PositiveID], Field(max_length=500)] = Field(default_factory=list)
 
 
 class CompanyWrite(RequestBody):
@@ -329,11 +352,49 @@ class ScopeWrite(RequestBody):
             self.value = normalize_network(self.value)
         elif self.kind == "url":
             self.value = normalize_url(self.value)
+        elif self.kind in ("root_domain", "subdomain"):
+            self.value = normalize_domain(self.value)
         elif self.kind == "icp":
             self.value = normalize_icp(self.value)
         else:
             self.value = normalize_keyword(self.value)
         return self
+
+
+class TaskScopeWrite(RequestBody):
+    kind: str
+    value: Identifier
+    reason: Description = ""
+
+
+class CompanyScopeEntry(RequestBody):
+    kind: str = ""
+    value: Identifier
+
+
+class CompanyScopeWrite(RequestBody):
+    scope: Annotated[list[CompanyScopeEntry | Identifier], Field(max_length=500)] | None = None
+    reason: Description = ""
+    reset: bool = False
+    # Legacy single-rule form; scope is the ARTEX contract.
+    kind: str | None = None
+    value: Identifier | None = None
+
+    @model_validator(mode="after")
+    def validate_scope(self):
+        if self.scope is None:
+            if self.kind is not None and self.value is not None:
+                self.scope = [CompanyScopeEntry(kind=self.kind, value=self.value)]
+            else:
+                self.scope = []
+        return self
+
+    def scope_inputs(self):
+        for entry in self.scope or ():
+            if isinstance(entry, str):
+                yield "", entry
+            else:
+                yield entry.kind, entry.value
 
 
 class AssetScopeEntry(RequestBody):

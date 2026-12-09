@@ -32,23 +32,6 @@ def domain_matches(host, rule):
     return rule["kind"] in ("domain", "root_domain") and host.endswith("." + rule_domain)
 
 
-def url_rule_matches(rule_url, target_url):
-    rule = urlsplit(rule_url)
-    target = urlsplit(target_url)
-    if rule.scheme != target.scheme or rule.hostname != target.hostname:
-        return False
-    rule_port = rule.port or (80 if rule.scheme == "http" else 443)
-    target_port = target.port or (80 if target.scheme == "http" else 443)
-    if rule_port != target_port:
-        return False
-    rule_path = rule.path or "/"
-    target_path = target.path or "/"
-    if rule_path == "/":
-        return True
-    prefix = rule_path.rstrip("/")
-    return target_path == prefix or target_path.startswith(prefix + "/")
-
-
 def match_target(rules, target):
     matched = []
     for rule in rules:
@@ -64,9 +47,6 @@ def match_target(rules, target):
                 if network.version == rule["net"].version and network.subnet_of(rule["net"]):
                     matched.append(rule["id"])
         elif target.kind == "url":
-            if rule["url"] is not None and url_rule_matches(rule["url"], target.value):
-                matched.append(rule["id"])
-                continue
             host = urlsplit(target.value).hostname
             if host is None:
                 continue
@@ -102,8 +82,11 @@ def load_scope_rules(conn, task_id):
     rules = [
         dict(row) for row in conn.execute(
             """
-            SELECT id, kind, domain, net, url, value, company_id, 'task' AS scope
-            FROM task_scope WHERE task_id = %s ORDER BY id
+            SELECT id, kind, domain, net, value, company_id, 'task' AS scope
+            FROM task_scope
+            WHERE task_id = %s AND approved_by_operator
+              AND COALESCE(expanded, false) = false
+            ORDER BY id
             """, (task_id,),
         )
     ]
@@ -117,8 +100,10 @@ def load_scope_rules(conn, task_id):
         rules.extend(
             dict(row) for row in conn.execute(
                 """
-                SELECT id, kind, domain, net, url, value, company_id, 'company' AS scope
-                FROM company_scope WHERE company_id = ANY(%s) ORDER BY id
+                SELECT id, kind, domain, net, value, company_id, 'company' AS scope
+                FROM company_scope
+                WHERE company_id = ANY(%s) AND approved_by_operator
+                ORDER BY id
                 """, (sorted(company_ids),),
             )
         )

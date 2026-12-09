@@ -6,7 +6,7 @@ def test_asset_dsl_keeps_filters_outside_or_and_counts_before_paging(client, art
     other = create_company(client)
     task = artex_task
     response = client.post("/api/assets", json={
-        "task_id": task["id"],
+        "task_id": int(task["id"]),
         "assets": [
             {
                 "type": "service", "url": "https://dsl-one.example.org",

@@ -3,16 +3,23 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from psycopg import errors
 
 from ...api import DB, MAX_ID, Cursor, PageSize, ResourceID, require_json
 from .attribution import resolve_asset_company
+from .coverage import coverage_graph, coverage_ledger, task_coverage
 from .dsl import compile_asset_dsl
 from .models import (
-    AssetAttach, AssetBatch, AssetDelete, AssetRecord, AssetType, AssetWrite, CompanyWrite, ScopeWrite,
+    AssetAttach, AssetBatch, AssetDelete, AssetRecord, AssetType, AssetWrite, CompanyScopeWrite,
+    CompanyWrite, IntentAssetsResponse, TaskScopeWrite,
 )
-from .scope import MANUAL_TASK_SCOPE_REASON, ScopeStore, add_manual_task_scope
+from .scope import (
+    MANUAL_TASK_SCOPE_REASON, CompanyScopeValidationError, ScopeStore, add_company_scope,
+    add_manual_task_scope, add_operator_task_scope, recompute_company_attribution,
+    task_scope_record,
+)
 from .store import AssetStore
 
 router = APIRouter(prefix="/api", tags=["Asset Graph"])
@@ -57,39 +64,51 @@ def list_assets(
         total = conn.execute("SELECT count(*) AS total FROM assets a" + where, params).fetchone()["total"]
         if task_id is not None and (dsl or company_id is None):
             query = """
-                SELECT a.*, l.source AS task_source, l.source_summary AS task_source_summary,
+                SELECT a.*, a.last_seen::text AS last_seen_text, l.source AS task_source, l.source_summary AS task_source_summary,
                        l.source_node_id AS task_source_node_id
                 FROM assets a LEFT JOIN task_asset_links l ON l.asset_id = a.id AND l.task_id = %s
             """
             row_params = [task_id, *params]
         else:
-            query = "SELECT a.* FROM assets a"
+            query = "SELECT a.*, a.last_seen::text AS last_seen_text FROM assets a"
             row_params = params
         rows = conn.execute(
             query + where + " ORDER BY a.last_seen DESC, a.id DESC LIMIT %s OFFSET %s",
             [*row_params, limit, offset],
         ).fetchall()
-    return {"count": len(rows), "total": total, "assets": [AssetRecord.from_row(row) for row in rows]}
+    assets = [
+        {**AssetRecord.from_row(row), "last_seen": row["last_seen_text"]}
+        for row in rows
+    ]
+    return {"count": len(assets), "total": total, "assets": assets}
 
 
 @router.post("/assets", dependencies=JSON)
 def register_asset(body: AssetBatch, db: DB):
     results, failures = [], []
-    for index, item in enumerate(body.assets):
-        try:
-            asset = AssetWrite.model_validate(item)
-            with db.connect() as conn:
-                company_id, company_source = resolve_asset_company(conn, asset)
-                if asset.company_id is not None:
-                    company_id, company_source = asset.company_id, "explicit"
-                row = AssetStore.register(
-                    conn, asset, company_id=company_id, company_source=company_source, task_id=body.task_id,
-                )
-            results.append({"index": index, "id": row["id"], "type": row["type"]})
-        except ValidationError as exc:
-            failures.append({"index": index, "error": exc.errors()[0]["msg"]})
-        except (errors.ForeignKeyViolation, errors.CheckViolation, errors.InvalidTextRepresentation) as exc:
-            failures.append({"index": index, "error": exc.diag.message_primary})
+    with db.connect() as conn, conn.transaction():
+        if body.task_id is not None:
+            row = conn.execute(
+                "SELECT id FROM tasks WHERE id = %s AND deleted_at IS NULL FOR SHARE",
+                (body.task_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "task not found")
+        for index, item in enumerate(body.assets):
+            try:
+                asset = AssetWrite.model_validate(item)
+                with conn.transaction():
+                    company_id, company_source = resolve_asset_company(conn, asset)
+                    if asset.company_id is not None:
+                        company_id, company_source = asset.company_id, "explicit"
+                    row = AssetStore.register(
+                        conn, asset, company_id=company_id, company_source=company_source, task_id=body.task_id,
+                    )
+                results.append({"index": index, "id": row["id"], "type": row["type"]})
+            except ValidationError as exc:
+                failures.append({"index": index, "error": exc.errors()[0]["msg"]})
+            except (errors.ForeignKeyViolation, errors.CheckViolation, errors.InvalidTextRepresentation) as exc:
+                failures.append({"index": index, "error": exc.diag.message_primary})
     return {"results": results or None, "errors": failures or None}
 
 
@@ -110,6 +129,8 @@ def asset_counts(
 
 @router.delete("/assets", dependencies=JSON)
 def delete_assets(body: AssetDelete, db: DB):
+    if not body.ids:
+        return JSONResponse({"error": "ids required"}, status_code=400)
     with db.connect() as conn:
         deleted = conn.execute("DELETE FROM assets WHERE id = ANY(%s::bigint[])", (body.ids,)).rowcount
     return {"deleted": deleted}
@@ -156,6 +177,13 @@ def update_company(company_id: ResourceID, body: CompanyWrite, db: DB):
             ).fetchone())
     except errors.UniqueViolation as exc:
         raise HTTPException(409, "company name already exists") from exc
+
+
+@router.post("/companies/reattribute")
+def reattribute_companies(db: DB):
+    with db.connect() as conn:
+        recompute_company_attribution(conn)
+    return {"ok": True}
 
 
 @router.delete("/companies/{company_id}")
@@ -230,22 +258,33 @@ def unlink_asset(task_id: ResourceID, asset_id: ResourceID, db: DB):
     return {"detached": asset_id}
 
 
+@router.get("/tasks/{task_id}/intent-assets", response_model=IntentAssetsResponse, response_model_exclude_none=True)
+def list_intent_assets(task_id: ResourceID, db: DB):
+    with db.connect() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        require_row(conn.execute(
+            "SELECT id FROM tasks WHERE id = %s AND deleted_at IS NULL", (task_id,),
+        ).fetchone())
+        return {"assets": AssetStore.intent_assets(conn, task_id)}
+
+
 @router.get("/companies/{company_id}/scope")
 def company_scope(company_id: ResourceID, db: DB, after_id: Cursor = 0, limit: PageSize = 50):
     return require_row(ScopeStore(db, company=True).list(company_id, after_id, limit))
 
 
 @router.post("/companies/{company_id}/scope", dependencies=JSON)
-def save_company_scope(company_id: ResourceID, body: ScopeWrite, db: DB):
-    return require_row(ScopeStore(db, company=True).save(company_id, body))
-
-
-@router.put("/companies/{company_id}/scope/{scope_id}", dependencies=JSON)
-def update_company_scope(company_id: ResourceID, scope_id: ResourceID, body: ScopeWrite, db: DB):
-    try:
-        return require_row(ScopeStore(db, company=True).update(company_id, scope_id, body))
-    except errors.UniqueViolation as exc:
-        raise HTTPException(409, "scope rule already exists") from exc
+def save_company_scope(company_id: ResourceID, body: CompanyScopeWrite, db: DB):
+    with db.connect() as conn:
+        require_row(conn.execute(
+            "SELECT id FROM companies WHERE id = %s", (company_id,),
+        ).fetchone())
+        try:
+            return add_company_scope(
+                conn, company_id, list(body.scope_inputs()), body.reason, body.reset,
+            )
+        except CompanyScopeValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 @router.delete("/companies/{company_id}/scope/{scope_id}", status_code=204)
@@ -254,22 +293,74 @@ def delete_company_scope(company_id: ResourceID, scope_id: ResourceID, db: DB):
     return Response(status_code=204)
 
 
+@router.get("/tasks/{task_id}/coverage")
+def task_coverage_summary(task_id: ResourceID, db: DB):
+    with db.connect() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        task = conn.execute(
+            """
+            SELECT id, exploration_id, coverage_enabled, status, paused, end_reason,
+                   completed_at >= deadline_at AS past_deadline
+            FROM tasks WHERE id = %s AND deleted_at IS NULL
+            """, (task_id,),
+        ).fetchone()
+        if task is None:
+            return JSONResponse({"error": "task not found"}, status_code=404)
+        if not task["coverage_enabled"]:
+            return {
+                "enabled": False, "scope_rows": 0, "denominator": 0, "tested": 0,
+                "pct": None, "by_type": [],
+            }
+        return {**task_coverage(conn, task_id), **coverage_ledger(conn, task)}
+
+
+@router.get("/tasks/{task_id}/coverage-graph")
+def task_coverage_graph(task_id: ResourceID, db: DB):
+    with db.connect() as conn:
+        require_row(conn.execute(
+            "SELECT id FROM tasks WHERE id = %s AND deleted_at IS NULL", (task_id,),
+        ).fetchone())
+        return coverage_graph(conn, task_id)
+
+
 @router.get("/tasks/{task_id}/scope")
-def task_scope(task_id: ResourceID, db: DB, after_id: Cursor = 0, limit: PageSize = 50):
-    return require_row(ScopeStore(db, company=False).list(task_id, after_id, limit))
+def task_scope(task_id: ResourceID, db: DB):
+    with db.connect() as conn:
+        require_row(conn.execute(
+            "SELECT id FROM tasks WHERE id = %s AND deleted_at IS NULL", (task_id,),
+        ).fetchone())
+        rows = conn.execute(
+            """
+            WITH context_tasks AS (
+                SELECT id AS task_id FROM tasks
+                WHERE id = %s AND deleted_at IS NULL
+                UNION ALL
+                SELECT source.id
+                FROM task_relations relation
+                JOIN tasks source ON source.id = relation.source_task_id AND source.deleted_at IS NULL
+                WHERE relation.task_id = %s
+            )
+            SELECT ts.*, COALESCE(c.name, '') AS company_name
+            FROM task_scope ts
+            JOIN context_tasks ctx ON ctx.task_id = ts.task_id
+            LEFT JOIN companies c ON c.id = ts.company_id
+            ORDER BY CASE WHEN ts.task_id = %s THEN 0 ELSE 1 END, ts.id
+            """, (task_id, task_id, task_id),
+        ).fetchall()
+    return {"scope": [task_scope_record(row) for row in rows]}
 
 
 @router.post("/tasks/{task_id}/scope", dependencies=JSON)
-def save_task_scope(task_id: ResourceID, body: ScopeWrite, db: DB):
-    return require_row(ScopeStore(db, company=False).save(task_id, body))
-
-
-@router.put("/tasks/{task_id}/scope/{scope_id}", dependencies=JSON)
-def update_task_scope(task_id: ResourceID, scope_id: ResourceID, body: ScopeWrite, db: DB):
-    try:
-        return require_row(ScopeStore(db, company=False).update(task_id, scope_id, body))
-    except errors.UniqueViolation as exc:
-        raise HTTPException(409, "scope rule already exists") from exc
+def save_task_scope(task_id: ResourceID, body: TaskScopeWrite, db: DB):
+    with db.connect() as conn:
+        require_row(conn.execute(
+            "SELECT id FROM tasks WHERE id = %s AND deleted_at IS NULL", (task_id,),
+        ).fetchone())
+        try:
+            row = add_operator_task_scope(conn, task_id, body.kind, body.value, body.reason)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    return task_scope_record(row)
 
 
 @router.delete("/tasks/{task_id}/scope/{scope_id}", status_code=204)

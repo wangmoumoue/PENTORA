@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Request
 
 from ..api import DB, Cursor, PageSize, ResourceID
+from ..tasks.models import TaskRecord
 from ..tasks.service import TaskService
 
 router = APIRouter(prefix="/api", tags=["Platform"])
@@ -15,11 +16,10 @@ def system_info(request: Request, db: DB):
         counts = {
             row["name"]: row["count"] for row in conn.execute(
                 """
-                SELECT 'tasks' AS name, count(*) AS count FROM tasks
+                SELECT 'tasks' AS name, count(*) AS count FROM tasks WHERE deleted_at IS NULL
                 UNION ALL SELECT 'assets', count(*) FROM assets
                 UNION ALL SELECT 'findings', count(*) FROM findings
                 UNION ALL SELECT 'tools', count(*) FROM tools
-                UNION ALL SELECT 'skills', count(*) FROM skills
                 UNION ALL SELECT 'mcp_servers', count(*) FROM mcp_servers
                 """
             )
@@ -41,30 +41,8 @@ def system_info(request: Request, db: DB):
 
 @router.get("/tasks/{task_id}/dashboard")
 def task_dashboard(task_id: ResourceID, db: DB):
+    context = TaskService(db).context(task_id)
     with db.connect() as conn:
-        task = TaskService.read_task(conn, task_id)
-        environment = conn.execute(
-            "SELECT * FROM task_environments WHERE task_id = %s", (task_id,),
-        ).fetchone()
-        scope = conn.execute(
-            "SELECT * FROM task_scope WHERE task_id = %s ORDER BY id", (task_id,),
-        ).fetchall()
-        constraints = conn.execute(
-            "SELECT * FROM task_constraints WHERE exploration_id = %s ORDER BY id",
-            (task["exploration_id"],),
-        ).fetchall()
-        exploration = conn.execute(
-            "SELECT * FROM explorations WHERE id = %s", (task["exploration_id"],),
-        ).fetchone()
-        asset_counts = {
-            row["type"]: row["count"] for row in conn.execute(
-                """
-                SELECT a.type, count(*) AS count FROM task_asset_links l
-                JOIN assets a ON a.id = l.asset_id WHERE l.task_id = %s
-                GROUP BY a.type ORDER BY a.type
-                """, (task_id,),
-            )
-        }
         finding_counts = {
             row["status"]: row["count"] for row in conn.execute(
                 "SELECT status, count(*) AS count FROM findings WHERE task_id = %s GROUP BY status",
@@ -72,42 +50,26 @@ def task_dashboard(task_id: ResourceID, db: DB):
             )
         }
         usage_counts = {
-            row["status"]: row["count"] for row in conn.execute(
-                "SELECT status, count(*) AS count FROM tool_usage WHERE task_id = %s GROUP BY status",
+            row["tool_key"]: row["count"] for row in conn.execute(
+                "SELECT tool_key, count(*) AS count FROM tool_usage WHERE task_id = %s GROUP BY tool_key",
                 (task_id,),
             )
         }
         intent_counts = {
             row["state"]: row["count"] for row in conn.execute(
                 """
-                SELECT n.state, count(*) AS count FROM exploration_nodes n
-                JOIN explorations e ON e.id = n.exploration_id
-                WHERE e.id = %s AND n.kind = 'intent' GROUP BY n.state
-                """, (task["exploration_id"],),
+                SELECT state, count(*) AS count FROM exploration_nodes
+                WHERE exploration_id = %s AND kind = 'intent' GROUP BY state
+                """, (context["task"]["exploration_id"],),
             )
         }
-        events = conn.execute(
-            "SELECT * FROM agent_events WHERE task_id = %s ORDER BY id DESC LIMIT 20", (task_id,),
-        ).fetchall()
-        runs = conn.execute(
-            "SELECT * FROM agent_runs WHERE task_id = %s ORDER BY id DESC LIMIT 5", (task_id,),
-        ).fetchall()
-        notifications = conn.execute(
-            "SELECT * FROM notifications WHERE task_id = %s ORDER BY id DESC LIMIT 10", (task_id,),
-        ).fetchall()
+    context["task"] = TaskRecord.model_validate(context["task"]).model_dump(exclude_none=True)
     return {
-        "task": task,
-        "environment": environment,
-        "exploration": exploration,
-        "scope": scope,
-        "constraints": constraints,
-        "asset_counts": asset_counts,
+        **context,
+        "asset_counts": context["assets"]["by_type"],
         "finding_counts": finding_counts,
         "tool_usage_counts": usage_counts,
         "intent_counts": intent_counts,
-        "events": events,
-        "runs": runs,
-        "notifications": notifications,
     }
 
 
@@ -115,21 +77,10 @@ def task_dashboard(task_id: ResourceID, db: DB):
 def task_timeline(task_id: ResourceID, db: DB, after_id: Cursor = 0, limit: PageSize = 100):
     with db.connect() as conn:
         task = TaskService.read_task(conn, task_id)
-        activity = conn.execute(
+        return conn.execute(
             """
             SELECT 'activity' AS source, a.id, a.created_at, a.kind, a.summary, a.detail, a.metadata
             FROM activity a WHERE a.exploration_id = %s AND a.id > %s
             ORDER BY a.id DESC LIMIT %s
             """, (task["exploration_id"], after_id, limit),
         ).fetchall()
-        events = conn.execute(
-            """
-            SELECT 'event' AS source, e.id, e.created_at, e.kind,
-                '' AS summary, '' AS detail, e.payload AS metadata
-            FROM agent_events e WHERE e.task_id = %s AND e.id > %s
-            ORDER BY e.id DESC LIMIT %s
-            """, (task_id, after_id, limit),
-        ).fetchall()
-    rows = [*activity, *events]
-    rows.sort(key=lambda row: (row["created_at"], row["id"]), reverse=True)
-    return rows[:limit]

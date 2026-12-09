@@ -4,7 +4,7 @@ from ipaddress import ip_address, ip_network
 from urllib.parse import urlsplit
 
 from ..graphs.asset.models import normalize_domain
-from .access import domain_matches, url_rule_matches
+from .access import domain_matches
 
 
 def _rule_ids(predicate, rules):
@@ -52,8 +52,6 @@ def review_asset_scope(asset, rules):
         host = urlsplit(url).hostname
 
         def url_match(rule):
-            if rule["url"] is not None and url_rule_matches(rule["url"], url):
-                return True
             if host is None:
                 return False
             if domain_matches(host, rule):

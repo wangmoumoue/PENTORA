@@ -61,9 +61,9 @@ def review_scope(task_id: ResourceID, asset_id: ResourceID, db: DB):
             raise HTTPException(404, "asset is not registered to this task")
         rules = conn.execute(
             """
-            SELECT id, kind, domain, net, url FROM task_scope
+            SELECT id, kind, domain, net FROM task_scope
             WHERE task_id = %s
-              AND kind IN ('root_domain', 'subdomain', 'ip', 'cidr', 'url')
+              AND kind IN ('root_domain', 'subdomain', 'ip', 'cidr')
             ORDER BY id
             """, (task_id,),
         ).fetchall()

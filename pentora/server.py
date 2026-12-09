@@ -6,6 +6,8 @@ from pathlib import Path
 
 import psycopg
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -14,6 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from .agents.routes import router as agent_router
 from .governance.routes import router as target_approval_router
 from .governance.targets import router as target_scope_router
+from .graphs.exploration.goals import router as goal_router
 from .graphs.exploration.read_routes import router as exploration_read_router
 from .graphs.exploration.routes import router as exploration_router
 from .graphs.asset.routes import router as asset_graph_router
@@ -46,6 +49,19 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
     app = FastAPI(title="PENTORA", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError):
+        if request.method == "POST" and request.url.path == "/api/tasks":
+            for error in exc.errors():
+                if error["type"] == "json_invalid":
+                    body = exc.body
+                    position = error["loc"][-1]
+                    reason = error["ctx"]["error"]
+                    if position >= len(body.rstrip()) or reason.startswith("Unterminated string"):
+                        reason = "unexpected EOF"
+                    return JSONResponse({"error": f"bad json: {reason}"}, status_code=400)
+        return await request_validation_exception_handler(request, exc)
+
     @app.exception_handler(TaskNotFound)
     async def missing_task(request: Request, exc: TaskNotFound):
         return JSONResponse({"detail": str(exc)}, status_code=404)
@@ -68,6 +84,7 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
     app.include_router(asset_graph_router)
     app.include_router(exploration_router)
     app.include_router(exploration_read_router)
+    app.include_router(goal_router)
     app.include_router(offline_tools_router)
     app.include_router(evidence_router)
     app.include_router(findings_router)
