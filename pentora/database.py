@@ -1,94 +1,14 @@
 """PostgreSQL connections and startup schema migrations."""
 
+from hashlib import sha256
+from pathlib import Path
+
 import psycopg
 from psycopg.rows import dict_row
 
-from .agents.schema import AGENT_ENGINE_SCHEMA, AGENT_RUNTIME_SCHEMA
-from .collaboration.schema import COLLABORATION_SCHEMA
-from .findings.schema import FINDINGS_SCHEMA
-from .governance.schema import TARGET_APPROVAL_SCHEMA
-from .graphs.asset.asset_alignment import ASSET_ALIGNMENT_SCHEMA
-from .graphs.asset.artex_alignment import ASSET_INDEX_ALIGNMENT_SCHEMA
-from .graphs.asset.catalog_schema import ASSET_TYPE_SCHEMA, CATALOG_SCHEMA
-from .graphs.asset.schema import ARTEX_ASSET_COLUMNS_SCHEMA, ASSET_DETAILS_SCHEMA, ASSET_GRAPH_SCHEMA
-from .graphs.exploration.artex_alignment import EXPLORATION_NODE_ALIGNMENT_SCHEMA
-from .graphs.exploration.schema import (
-    EXPLORATION_AUDIT_COLUMNS,
-    EXPLORATION_COMPATIBILITY_COLUMNS,
-    EXPLORATION_INTENT_SCHEMA,
-    EXPLORATION_SCHEMA,
-)
-from .graphs.integrity import GRAPH_INTEGRITY_SCHEMA
-from .schema_followup import SCHEMA_FOLLOWUP, TASK_CONSTRAINT_ALIGNMENT
-from .tasks.artex_alignment import TASK_EXPLORATION_ALIGNMENT_SCHEMA
-from .tasks.trigger_alignment import TASK_TRIGGER_ALIGNMENT_SCHEMA
-from .tasks.schema import TASK_ENVIRONMENT_SCHEMA, TASK_MANAGEMENT_SCHEMA
-from .evidence.schema import EVIDENCE_SCHEMA, EVIDENCE_REVIEW_SCHEMA
-from .tools.schema import (
-    TOOL_AGENT_ALIGNMENT_SCHEMA,
-    TOOL_COLLECTION_SCHEMA,
-    TOOL_FOUNDATION_SCHEMA,
-    TOOL_USAGE_ALIGNMENT_SCHEMA,
-)
-
-# Serialize initialization across server processes connected to the same database.
-SCHEMA_LOCK = 802737341900931
-MIGRATIONS = {
-    1: (
-        """
-        CREATE TABLE tasks (
-            id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-            name TEXT NOT NULL,
-            description TEXT NOT NULL,
-            goal TEXT NOT NULL,
-            scope TEXT NOT NULL,
-            status TEXT NOT NULL CHECK (status IN ('created', 'running', 'paused', 'stopped')),
-            created_at TIMESTAMPTZ NOT NULL,
-            updated_at TIMESTAMPTZ NOT NULL
-        )
-        """,
-        """
-        CREATE TABLE task_activity (
-            id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-            task_id BIGINT NOT NULL REFERENCES tasks(id),
-            action TEXT NOT NULL,
-            previous_status TEXT,
-            status TEXT NOT NULL,
-            created_at TIMESTAMPTZ NOT NULL
-        )
-        """,
-        "CREATE INDEX task_activity_task_id_id ON task_activity (task_id, id)",
-    ),
-    2: ASSET_GRAPH_SCHEMA,
-    3: ASSET_DETAILS_SCHEMA,
-    4: ARTEX_ASSET_COLUMNS_SCHEMA,
-    5: CATALOG_SCHEMA,
-    6: ASSET_ALIGNMENT_SCHEMA,
-    7: EXPLORATION_SCHEMA,
-    8: EXPLORATION_AUDIT_COLUMNS,
-    9: EXPLORATION_COMPATIBILITY_COLUMNS,
-    10: GRAPH_INTEGRITY_SCHEMA,
-    11: TASK_MANAGEMENT_SCHEMA,
-    12: TOOL_FOUNDATION_SCHEMA + EVIDENCE_SCHEMA,
-    13: EVIDENCE_REVIEW_SCHEMA,
-    14: TARGET_APPROVAL_SCHEMA,
-    15: TASK_ENVIRONMENT_SCHEMA,
-    16: ASSET_TYPE_SCHEMA,
-    17: EXPLORATION_INTENT_SCHEMA,
-    18: TOOL_COLLECTION_SCHEMA,
-    19: TASK_EXPLORATION_ALIGNMENT_SCHEMA,
-    20: EXPLORATION_NODE_ALIGNMENT_SCHEMA,
-    21: ASSET_INDEX_ALIGNMENT_SCHEMA,
-    22: TOOL_USAGE_ALIGNMENT_SCHEMA,
-    23: SCHEMA_FOLLOWUP,
-    24: TASK_TRIGGER_ALIGNMENT_SCHEMA,
-    25: TASK_CONSTRAINT_ALIGNMENT,
-    26: TOOL_AGENT_ALIGNMENT_SCHEMA,
-    27: AGENT_ENGINE_SCHEMA,
-    28: FINDINGS_SCHEMA,
-    29: COLLABORATION_SCHEMA,
-    30: AGENT_RUNTIME_SCHEMA,
-}
+ARTEX_SCHEMA_LOCK = 7337741001
+ARTEX_SQL = Path(__file__).with_name("artex_sql")
+ARTEX_LEDGER_COLUMNS = {"version", "name", "checksum", "applied_at"}
 
 
 class Database:
@@ -100,20 +20,67 @@ class Database:
         return psycopg.connect(self.dsn, connect_timeout=5, row_factory=dict_row)
 
     def initialize(self):
+        """Initialize or verify the pinned ARTEX schema."""
         with self.connect() as conn:
-            conn.execute("SELECT pg_advisory_xact_lock(%s)", (SCHEMA_LOCK,))
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version INTEGER PRIMARY KEY,
-                    applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-            applied = {row["version"] for row in conn.execute("SELECT version FROM schema_migrations")}
-            if applied.difference(MIGRATIONS):
-                raise RuntimeError("database contains unsupported schema migrations")
-            for version, statements in sorted(MIGRATIONS.items()):
-                if version in applied:
-                    continue
-                for statement in statements:
-                    conn.execute(statement)
-                conn.execute("INSERT INTO schema_migrations (version) VALUES (%s)", (version,))
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (ARTEX_SCHEMA_LOCK,))
+            conn.execute("SET LOCAL search_path TO public")
+            columns = {
+                row["column_name"]
+                for row in conn.execute("""
+                    SELECT column_name FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'schema_migrations'
+                """)
+            }
+            if columns and columns != ARTEX_LEDGER_COLUMNS:
+                raise RuntimeError("database has a non-ARTEX migration ledger; initialize with an empty database")
+            if not columns:
+                existing = conn.execute("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_tables WHERE schemaname = 'public'
+                    ) AS present
+                """).fetchone()["present"]
+                if existing:
+                    raise RuntimeError("cannot initialize a database that has tables but no migration ledger")
+                conn.execute((ARTEX_SQL / "schema.sql").read_text(encoding="utf-8"))
+                conn.execute("""
+                    CREATE TABLE schema_migrations (
+                        version INTEGER PRIMARY KEY,
+                        name TEXT,
+                        checksum TEXT,
+                        applied_at TIMESTAMPTZ DEFAULT now()
+                    )
+                """)
+            self._apply_artex(conn)
+
+    @staticmethod
+    def _apply_artex(conn):
+        files = {
+            int(path.name.split("_", 1)[0]): path
+            for path in sorted((ARTEX_SQL / "migrations").glob("*.sql"))
+        }
+        if list(files) != list(range(1, 30)):
+            raise RuntimeError("pinned ARTEX migrations 0001–0029 are incomplete")
+        applied = {
+            row["version"]: row
+            for row in conn.execute("SELECT version, name, checksum FROM schema_migrations")
+        }
+        if applied.keys() - files.keys():
+            raise RuntimeError("database contains unsupported ARTEX schema migrations")
+        latest = max(applied, default=0)
+        for version, path in files.items():
+            content = path.read_bytes().replace(b"\r\n", b"\n")
+            checksum = sha256(content).hexdigest()
+            if version in applied:
+                # ARTEX hashes the checkout bytes. Older local ledgers used CRLF.
+                windows_checksum = sha256(content.replace(b"\n", b"\r\n")).hexdigest()
+                row = applied[version]
+                if row["name"] != path.name or row["checksum"] not in {checksum, windows_checksum}:
+                    raise RuntimeError(f"schema migration {version:04d} differs from the pinned ARTEX revision")
+                continue
+            if version < latest:
+                raise RuntimeError(f"schema migration {version:04d} is missing from the database ledger")
+            conn.execute(content.decode("utf-8"))
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, checksum) VALUES (%s, %s, %s)",
+                (version, path.name, checksum),
+            )

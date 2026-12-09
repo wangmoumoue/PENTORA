@@ -1,7 +1,6 @@
 import psycopg
 from psycopg.rows import dict_row
 
-from conftest import create_task
 from pentora.graphs.asset.scope import MANUAL_TASK_SCOPE_REASON
 
 
@@ -15,8 +14,8 @@ def _task_scope_rows(dsn, task_id):
         ).fetchall()
 
 
-def test_scope_request_creates_asset_and_task_scope_rule(client, database_dsn):
-    task = create_task(client)
+def test_scope_request_creates_asset_and_task_scope_rule(client, database_dsn, artex_task):
+    task = artex_task
     response = client.post(
         f"/api/tasks/{task['id']}/assets", json={"scope": ["example.org"]},
     )
@@ -44,13 +43,6 @@ def test_scope_request_creates_asset_and_task_scope_rule(client, database_dsn):
         "reason": MANUAL_TASK_SCOPE_REASON,
     }]
 
-    checked = client.post(
-        f"/api/tasks/{task['id']}/scope/check",
-        json={"targets": ["example.org", "app.example.org"]},
-    )
-    assert checked.status_code == 200, checked.text
-    assert checked.json()["allowed"] is True
-
     again = client.post(
         f"/api/tasks/{task['id']}/assets", json={"scope": ["example.org"]},
     )
@@ -64,8 +56,8 @@ def test_scope_request_creates_asset_and_task_scope_rule(client, database_dsn):
     }
 
 
-def test_scope_request_accepts_artex_scope_kinds(client, database_dsn):
-    task = create_task(client)
+def test_scope_request_accepts_artex_scope_kinds(client, database_dsn, artex_task):
+    task = artex_task
     response = client.post(
         f"/api/tasks/{task['id']}/assets",
         json={"scope": [

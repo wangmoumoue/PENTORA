@@ -30,7 +30,7 @@ python3 -m venv .venv
 docker.exe compose --env-file "$(wslpath -w "$PWD/.env")" -f "$(wslpath -w "$PWD/compose.yaml")" up -d --wait
 ```
 
-Compose 使用 PostgreSQL 16，数据库端口绑定到 `127.0.0.1:5432`，数据保存在 `pentora_postgres_data` 卷中。FastAPI 启动时会执行版本化迁移。默认读取当前目录的 `config.json`，`PENTORA_CONFIG` 可指定其他文件。`PENTORA_PG_DSN`、`PENTORA_PORT`、`PENTORA_LOG_LEVEL`、`PENTORA_LOG_FORMAT` 分别覆盖文件中的设置。`PENTORA_LOG_FORMAT=json` 时应用日志以单行 JSON 输出。
+Compose 使用 PostgreSQL 16，数据库端口绑定到 `127.0.0.1:5432`，数据保存在 `pentora_postgres_data` 卷中。FastAPI 启动时使用项目内固定的 ARTEX 基础 SQL 和 29 个编号迁移初始化空库，共创建 74 张表（含迁移账本）。旧版 PENTORA 迁移账本不再受支持。默认读取当前目录的 `config.json`，`PENTORA_CONFIG` 可指定其他文件。`PENTORA_PG_DSN`、`PENTORA_PORT`、`PENTORA_LOG_LEVEL`、`PENTORA_LOG_FORMAT` 分别覆盖文件中的设置。`PENTORA_LOG_FORMAT=json` 时应用日志以单行 JSON 输出。
 
 默认监听 `127.0.0.1:8787`。打开 [Swagger UI](http://127.0.0.1:8787/docs) 可创建任务并尝试生命周期操作。
 

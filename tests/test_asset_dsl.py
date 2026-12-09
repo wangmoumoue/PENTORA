@@ -1,10 +1,10 @@
-from conftest import create_company, create_task
+from conftest import create_company
 
 
-def test_asset_dsl_keeps_filters_outside_or_and_counts_before_paging(client):
+def test_asset_dsl_keeps_filters_outside_or_and_counts_before_paging(client, artex_task):
     company = create_company(client)
     other = create_company(client)
-    task = create_task(client)
+    task = artex_task
     response = client.post("/api/assets", json={
         "task_id": task["id"],
         "assets": [

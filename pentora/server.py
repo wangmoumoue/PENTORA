@@ -11,13 +11,10 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
 
-from .agents.providers.deepseek import build_provider
-from .agents.providers.pool import LLMPool
-from .agents.providers.recording import RecordingProvider
 from .agents.routes import router as agent_router
-from .agents.engine import TaskSupervisor
 from .governance.routes import router as target_approval_router
 from .governance.targets import router as target_scope_router
+from .graphs.exploration.read_routes import router as exploration_read_router
 from .graphs.exploration.routes import router as exploration_router
 from .graphs.asset.routes import router as asset_graph_router
 from .collaboration.routes import router as collaboration_router
@@ -28,7 +25,6 @@ from .evidence.routes import router as evidence_router
 from .findings.routes import router as findings_router
 from .tasks.categories import router as task_category_router
 from .tasks.routes import router as task_router
-from .tools.catalog import seed_catalog
 from .tools.routes import router as offline_tools_router
 from .web.routes import router as platform_router
 
@@ -41,37 +37,11 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
         config = settings or Settings.load()
         database = Database(config.database_dsn)
 
-        def initialize_database():
-            with database.connect() as conn:
-                artex_ledger = conn.execute("""
-                    SELECT count(*) = 2 AS present
-                    FROM information_schema.columns
-                    WHERE table_schema = current_schema()
-                      AND table_name = 'schema_migrations'
-                      AND column_name IN ('name', 'checksum')
-                """).fetchone()["present"]
-            if artex_ledger:
-                return True
-            database.initialize()
-            with database.connect() as conn:
-                seed_catalog(conn)
-
-        artex_ledger = await run_in_threadpool(initialize_database)
+        await run_in_threadpool(database.initialize)
         app.state.database = database
         app.state.tasks = TaskService(database)
-        if artex_ledger:
-            logger.info("PostgreSQL ready for the Asset Graph API")
-            yield
-            return
-        raw_llm = provider if provider is not None else build_provider(config)
-        app.state.llm = RecordingProvider(database, LLMPool([raw_llm])) if raw_llm else None
-        app.state.supervisor = TaskSupervisor(database, app.state.llm)
-        await run_in_threadpool(app.state.supervisor.recover)
-        logger.info("PostgreSQL schema ready")
-        try:
-            yield
-        finally:
-            await run_in_threadpool(app.state.supervisor.shutdown)
+        logger.info("PostgreSQL ready with the ARTEX schema")
+        yield
 
     app = FastAPI(title="PENTORA", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
@@ -97,6 +67,7 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
     app.include_router(task_category_router)
     app.include_router(asset_graph_router)
     app.include_router(exploration_router)
+    app.include_router(exploration_read_router)
     app.include_router(offline_tools_router)
     app.include_router(evidence_router)
     app.include_router(findings_router)

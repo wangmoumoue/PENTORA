@@ -1,8 +1,9 @@
 """Request models for manual exploration records."""
 
+from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from ..common import Description, Label, PositiveID, RequestBody
 
@@ -11,7 +12,7 @@ STATES_BY_KIND = {
     "goal": {"open", "met", "abandoned"},
     "intent": {"open", "running", "paused", "done", "blocked", "exhausted", "stopped", "deleted"},
     "fact": {"confirmed", "dismissed", "origin"},
-    "finding": {"candidate", "unconfirmed", "confirmed", "dismissed"},
+    "finding": {"confirmed", "dismissed"},
     "hint": {"active", "consumed"},
     "digest": {"active", "superseded"},
 }
@@ -20,8 +21,65 @@ IntentState = Literal["open", "running", "paused", "done", "blocked", "exhausted
 NodeState = Literal[
     "open", "met", "abandoned", "running", "paused", "done", "blocked", "exhausted",
     "stopped", "deleted", "confirmed", "dismissed", "origin", "active", "consumed",
-    "superseded", "candidate", "unconfirmed",
+    "superseded",
 ]
+
+
+NodeKind = Literal["begin", "goal", "intent", "fact", "finding", "hint", "digest"]
+
+
+class ExplorationRecord(BaseModel):
+    id: int
+    description: str | None
+    goal: str
+    status: Literal["open", "achieved", "failed"]
+    created_at: datetime
+    updated_at: datetime
+    round_no: int
+
+
+class NodeRecord(BaseModel):
+    id: int
+    exploration_id: int
+    kind: NodeKind
+    payload: dict
+    priority: int
+    state: NodeState
+    origin: str | None
+    owner: str | None
+    blocked_reason: str | None
+    delete_reason: str | None
+    created_at: datetime
+    updated_at: datetime
+    completed_at: datetime | None
+    content_version: int
+    cold_since_round: int | None
+    last_heartbeat_at: datetime | None
+
+
+class EdgeRecord(BaseModel):
+    exploration_id: int
+    src_id: int
+    dst_id: int
+    rel: EdgeKind
+    created_at: datetime
+
+
+class AnchorRecord(BaseModel):
+    node_id: int
+    asset_id: int
+
+
+class GraphAnchor(AnchorRecord):
+    type: str
+    identifier: str
+
+
+class GraphSnapshot(BaseModel):
+    exploration: ExplorationRecord
+    nodes: list[NodeRecord]
+    edges: list[EdgeRecord]
+    anchors: list[GraphAnchor]
 
 
 class ExplorationStatus(RequestBody):
@@ -29,7 +87,7 @@ class ExplorationStatus(RequestBody):
 
 
 class NodeWrite(RequestBody):
-    kind: Literal["begin", "goal", "intent", "fact", "finding", "hint", "digest"]
+    kind: NodeKind
     state: NodeState
     summary: Label
     detail: Description = ""
