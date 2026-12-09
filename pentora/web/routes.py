@@ -39,49 +39,6 @@ def system_info(request: Request, db: DB):
     }
 
 
-@router.get("/asset-relations")
-def list_asset_relations(db: DB, after_id: Cursor = 0, limit: PageSize = 100):
-    with db.connect() as conn:
-        return conn.execute(
-            """
-            SELECT r.*, s.type AS source_type, s.identifier AS source_identifier,
-                t.type AS target_type, t.identifier AS target_identifier
-            FROM asset_relations r
-            JOIN asset_api_records s ON s.id = r.source_asset_id
-            JOIN asset_api_records t ON t.id = r.target_asset_id
-            WHERE r.id > %s ORDER BY r.id LIMIT %s
-            """, (after_id, limit),
-        ).fetchall()
-
-
-@router.get("/tasks/{task_id}/asset-graph")
-def task_asset_graph(task_id: ResourceID, db: DB):
-    with db.connect() as conn:
-        TaskService.read_task(conn, task_id)
-        assets = conn.execute(
-            """
-            SELECT a.* FROM task_asset_links l JOIN asset_api_records a ON a.id = l.asset_id
-            WHERE l.task_id = %s ORDER BY a.id
-            """, (task_id,),
-        ).fetchall()
-        asset_ids = [asset["id"] for asset in assets]
-        relations = []
-        if asset_ids:
-            relations = conn.execute(
-                """
-                SELECT r.*, s.type AS source_type, s.identifier AS source_identifier,
-                    t.type AS target_type, t.identifier AS target_identifier
-                FROM asset_relations r
-                JOIN asset_api_records s ON s.id = r.source_asset_id
-                JOIN asset_api_records t ON t.id = r.target_asset_id
-                WHERE r.source_asset_id = ANY(%s::bigint[])
-                  AND r.target_asset_id = ANY(%s::bigint[])
-                ORDER BY r.id
-                """, (asset_ids, asset_ids),
-            ).fetchall()
-    return {"assets": assets, "relations": relations}
-
-
 @router.get("/tasks/{task_id}/dashboard")
 def task_dashboard(task_id: ResourceID, db: DB):
     with db.connect() as conn:

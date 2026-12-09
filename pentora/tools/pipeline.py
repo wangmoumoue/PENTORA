@@ -239,7 +239,6 @@ def _ingest_dns(conn, *, task_id, task_company_id, exploration_id, usage_id, res
         )
         asset_ids.append(ip_row["id"])
         addresses.append(address)
-        AssetStore.relate(conn, host_row["id"], ip_row["id"], "resolves_to")
     summary = f"DNS lookup for {host} returned {len(addresses)} address(es)"
     detail = ", ".join(addresses)
     fact = _record_fact(
@@ -274,7 +273,6 @@ def _ingest_http(conn, *, task_id, task_company_id, exploration_id, usage_id, re
     host_row = _ingest_asset(
         conn, _host_body(conn, task_id, host, f"Host of {url}"), task_company_id, task_id,
     )
-    AssetStore.relate(conn, url_row["id"], host_row["id"], "hosted_on")
     summary = f"HTTP probe of {url} returned status {result.get('status_code')}"
     detail = result.get("page_title") or result.get("server") or ""
     fact = _record_fact(
@@ -295,10 +293,7 @@ def _ingest_http(conn, *, task_id, task_company_id, exploration_id, usage_id, re
 
 def _ingest_lab(conn, *, task_id, task_company_id, exploration_id, usage_id, result, intent_id=None, actor="tool"):
     assets = [AssetWrite.model_validate(item) for item in result["assets"]]
-    rows = []
-    for body in assets:
-        rows.append((body, _ingest_asset(conn, body, task_company_id, task_id)))
-    asset_ids = [row["id"] for _, row in rows]
+    asset_ids = [_ingest_asset(conn, body, task_company_id, task_id)["id"] for body in assets]
     asset_count = len(dict.fromkeys(asset_ids))
     source = result.get("source", "inline")
     summary = f"Loaded {asset_count} asset(s) from lab inventory {source}"
@@ -309,40 +304,6 @@ def _ingest_lab(conn, *, task_id, task_company_id, exploration_id, usage_id, res
     )
     _link_assets(conn, task_id, asset_ids, fact["id"], f"Lab inventory {source}")
 
-    index = {}
-    for body, row in rows:
-        index[(body.type, body.identifier)] = row
-        if body.type in ("root_domain", "subdomain") and body.domain:
-            index.setdefault(("domain", body.domain), row)
-        if body.type == "ip" and body.ip:
-            index.setdefault(("ip", body.ip), row)
-        if body.type == "cidr" and body.c_segment:
-            index.setdefault(("cidr", body.c_segment), row)
-        if body.type == "url" and body.url:
-            index.setdefault(("url", body.url), row)
-
-    for body, row in rows:
-        if body.type in ("root_domain", "subdomain") and body.root_domain:
-            target = index.get(("root_domain", body.root_domain))
-            if target is not None:
-                AssetStore.relate(conn, row["id"], target["id"], "subdomain_of")
-        if body.type == "ip" and body.c_segment:
-            target = index.get(("cidr", body.c_segment))
-            if target is not None:
-                AssetStore.relate(conn, row["id"], target["id"], "in_network")
-        if body.type == "url":
-            host = urlsplit(body.url).hostname
-            target = index.get(("domain", host)) or index.get(("ip", host))
-            if target is not None:
-                AssetStore.relate(conn, row["id"], target["id"], "hosted_on")
-        if body.type in ("service", "endpoint", "app"):
-            target = None
-            if body.domain:
-                target = index.get(("domain", body.domain))
-            if target is None and body.ip:
-                target = index.get(("ip", body.ip))
-            if target is not None:
-                AssetStore.relate(conn, row["id"], target["id"], "runs_on")
     return {"fact_node_id": fact["id"], "asset_ids": list(dict.fromkeys(asset_ids))}
 
 
@@ -364,7 +325,6 @@ def _security_url_assets(conn, *, task_id, task_company_id, result, description)
     host_row = _ingest_asset(
         conn, _host_body(conn, task_id, host, f"Host of {url}"), task_company_id, task_id,
     )
-    AssetStore.relate(conn, url_row["id"], host_row["id"], "hosted_on")
     return url_row, host_row
 
 
@@ -455,7 +415,6 @@ def _ingest_service_baseline(conn, *, task_id, task_company_id, exploration_id, 
         )
         service_row = _ingest_asset(conn, service_body, task_company_id, task_id)
         asset_ids.append(service_row["id"])
-        AssetStore.relate(conn, service_row["id"], host_row["id"], "runs_on")
     summary = f"Service baseline {host}:{port} reachable={bool(result.get('reachable'))}"
     fact = _record_fact(
         conn, exploration_id, summary, result.get("banner") or "",

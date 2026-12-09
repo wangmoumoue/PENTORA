@@ -64,8 +64,8 @@ def resolve_asset_company(conn, asset, *, task_company_id=None):
     treated as ambiguous and leaves the asset unowned. When the task itself has
     an owning company, it is used as a fallback before storing no owner.
     """
-    if asset.domain:
-        company_id = _domain_company(conn, asset.domain)
+    if asset.root_domain or asset.domain:
+        company_id = _domain_company(conn, asset.root_domain or asset.domain)
         if company_id is not None:
             return company_id, "scope"
     if asset.ip:
@@ -81,8 +81,8 @@ def resolve_asset_company(conn, asset, *, task_company_id=None):
             company_id = _network_company(conn, str(network))
             if company_id is not None:
                 return company_id, "scope"
-    if asset.icp:
-        company_id = _icp_company(conn, asset.icp.casefold())
+    if asset.icp or asset.app_icp:
+        company_id = _icp_company(conn, (asset.icp or asset.app_icp).casefold())
         if company_id is not None:
             return company_id, "scope"
     if task_company_id is not None:

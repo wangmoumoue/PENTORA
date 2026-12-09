@@ -42,13 +42,27 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
         database = Database(config.database_dsn)
 
         def initialize_database():
+            with database.connect() as conn:
+                artex_ledger = conn.execute("""
+                    SELECT count(*) = 2 AS present
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'schema_migrations'
+                      AND column_name IN ('name', 'checksum')
+                """).fetchone()["present"]
+            if artex_ledger:
+                return True
             database.initialize()
             with database.connect() as conn:
                 seed_catalog(conn)
 
-        await run_in_threadpool(initialize_database)
+        artex_ledger = await run_in_threadpool(initialize_database)
         app.state.database = database
         app.state.tasks = TaskService(database)
+        if artex_ledger:
+            logger.info("PostgreSQL ready for the Asset Graph API")
+            yield
+            return
         raw_llm = provider if provider is not None else build_provider(config)
         app.state.llm = RecordingProvider(database, LLMPool([raw_llm])) if raw_llm else None
         app.state.supervisor = TaskSupervisor(database, app.state.llm)

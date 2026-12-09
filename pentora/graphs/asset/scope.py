@@ -5,6 +5,26 @@ from psycopg import errors, sql
 from ...database import Database
 from .models import ScopeWrite
 
+MANUAL_TASK_SCOPE_REASON = "manually added on the test assets page"
+
+
+def add_manual_task_scope(conn, task_id, *, kind, domain=None, net=None, value=None,
+                          reason=MANUAL_TASK_SCOPE_REASON):
+    """Insert one manual task scope rule; return True when it was created.
+
+    Existing rules are reused unchanged, matching ARTEX's
+    RegisterTaskAssetScopes (ON CONFLICT DO NOTHING plus a row-count result).
+    """
+    row = conn.execute(
+        """
+        INSERT INTO task_scope (task_id, kind, domain, net, value, reason, source)
+        VALUES (%s, %s, %s, %s, %s, %s, 'manual')
+        ON CONFLICT DO NOTHING
+        RETURNING id
+        """, (task_id, kind, domain, net, value, reason),
+    ).fetchone()
+    return row is not None
+
 
 class ScopeStore:
     def __init__(self, db: Database, *, company: bool):

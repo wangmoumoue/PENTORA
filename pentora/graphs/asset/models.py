@@ -2,7 +2,7 @@
 
 import re
 from datetime import datetime
-from ipaddress import ip_address, ip_network
+from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from typing import Annotated, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -15,7 +15,7 @@ from ...api import MAX_ID
 from ..common import Description, Label, PositiveID, RequestBody, database_text
 
 AssetType = Literal[
-    "root_domain", "subdomain", "ip", "cidr", "app", "service", "endpoint", "url",
+    "root_domain", "subdomain", "ip", "app", "service", "endpoint",
 ]
 ScopeKind = Literal["domain", "ip", "cidr", "url", "icp", "keyword"]
 
@@ -93,6 +93,77 @@ def normalize_url(value: str) -> str:
     return normalized
 
 
+def normalize_asset_url(value: str) -> str:
+    parts = urlsplit(value)
+    authority = parts.netloc.rsplit("@", 1)[-1].lower()
+    path = parts.path
+    if path == "/" and not parts.query and not parts.fragment:
+        path = ""
+    return urlunsplit((parts.scheme.lower(), authority, path, parts.query, parts.fragment))
+
+
+def normalize_icp(value: str) -> str:
+    """Fold case and drop every whitespace character, matching ARTEX ICP rules."""
+    return "".join(value.split()).casefold()
+
+
+def normalize_keyword(value: str) -> str:
+    """Fold case and collapse whitespace, matching ARTEX keyword rules."""
+    return " ".join(value.split()).casefold()
+
+
+def host_network(value: str) -> str:
+    """Render a bare IP as the single-host CIDR stored in task_scope.net."""
+    address = ip_address(value)
+    return f"{address}/{32 if address.version == 4 else 128}"
+
+
+class AssetRecord(RequestBody):
+    id: int
+    type: AssetType
+    task_ids: list[int]
+    last_seen: datetime
+    company_id: int | None = None
+    domain: str | None = None
+    root_domain: str | None = None
+    ip: str | None = None
+    c_segment: IPv4Network | IPv6Network | None = None
+    port: int | None = None
+    icp: str | None = None
+    bound_domains: list[str] | None = None
+    open_ports: list[dict] | None = None
+    record_type: str | None = None
+    record_value: list[str] | None = None
+    bundle_id: str | None = None
+    app_name: str | None = None
+    category: str | None = None
+    app_description: str | None = None
+    app_icp: str | None = None
+    url: str | None = None
+    service_type: Literal["http", "other"] | None = None
+    service_name: str | None = None
+    favicon_mmh3: str | None = None
+    status_code: int | None = None
+    content_length: int | None = None
+    page_title: str | None = None
+    technologies: list[str] | None = None
+    auth: list[dict] | None = None
+    method: str | None = None
+    params: list[dict] | None = None
+    extra: dict | None = None
+    task_source: str | None = None
+    task_source_summary: str | None = None
+    task_source_node_id: int | None = None
+
+    @classmethod
+    def from_row(cls, row):
+        data = {
+            key: row[key] for key in cls.model_fields
+            if key in row and (key == "task_ids" or row[key] not in (None, "", [], {}))
+        }
+        return cls.model_validate(data).model_dump(mode="json", exclude_none=True)
+
+
 class AssetDetails(RequestBody):
     domain: Domain | None = None
     root_domain: Domain | None = None
@@ -116,8 +187,8 @@ class AssetDetails(RequestBody):
     url: Identifier | None = None
     service_type: Literal["http", "other"] | None = None
     service_name: Label | None = None
-    status_code: Annotated[int, Field(ge=100, le=599)] | None = None
-    content_length: Annotated[int, Field(ge=0, le=MAX_ID)] | None = None
+    status_code: Annotated[int, Field(ge=-(2**31), le=2**31 - 1)] | None = None
+    content_length: Annotated[int, Field(ge=-MAX_ID - 1, le=MAX_ID)] | None = None
     page_title: Description | None = None
     technologies: MetadataList | None = None
     method: Label | None = None
@@ -126,12 +197,52 @@ class AssetDetails(RequestBody):
 
 class AssetWrite(AssetDetails):
     type: AssetType
-    identifier: Identifier
+    identifier: Identifier | None = None
     description: Description = ""
+    service_ip: IPAddress | None = None
     company_id: PositiveID | None = None
 
     @model_validator(mode="after")
     def normalize_identifier(self):
+        if self.identifier is None:
+            self.identifier = {
+                "root_domain": self.domain, "subdomain": self.domain, "ip": self.ip,
+                "app": self.bundle_id or self.app_name, "service": self.url or self.service_name,
+                "endpoint": self.url,
+            }[self.type]
+        if self.identifier is None:
+            raise ValueError("asset identity fields are required")
+        if self.type == "app":
+            if not self.app_name:
+                raise ValueError("app_name is required")
+            if self.description and not self.app_description:
+                self.app_description = self.description
+        if self.type == "endpoint" or (self.type == "service" and self.url):
+            if not self.url:
+                raise ValueError("url is required")
+            self.url = normalize_asset_url(self.url)
+            if self.service_ip is not None:
+                self.ip = self.service_ip
+            parts = urlsplit(self.url)
+            self.domain = parts.hostname
+            self.port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+            if self.type == "endpoint" and not self.method:
+                raise ValueError("method is required")
+            if self.type == "service":
+                self.service_type = "http"
+                self.service_name = parts.scheme.upper()
+        elif self.type == "service":
+            if not (self.domain or self.ip) or not self.port or not self.service_name:
+                raise ValueError("domain or ip, port and service_name are required")
+            self.service_type = "other"
+            self.service_name = self.service_name.strip().lower()
+        if self.type in ("service", "endpoint"):
+            if self.domain:
+                self.root_domain = publicsuffix2.get_sld(self.domain, strict=True) or self.domain
+            if self.ip:
+                address = ip_address(self.ip)
+                prefix = 24 if address.version == 4 else 48
+                self.c_segment = str(ip_network(f"{address}/{prefix}", strict=False))
         if self.type in ("root_domain", "subdomain"):
             self.identifier = normalize_domain(self.identifier)
             if self.type == "subdomain":
@@ -148,34 +259,6 @@ class AssetWrite(AssetDetails):
             address = ip_address(self.identifier)
             prefix = 24 if address.version == 4 else 48
             self.c_segment = str(ip_network(f"{self.identifier}/{prefix}", strict=False))
-        elif self.type == "cidr":
-            self.identifier = normalize_network(self.identifier)
-            if self.c_segment is not None and self.c_segment != self.identifier:
-                raise ValueError("c_segment must match the asset identifier")
-            self.c_segment = self.identifier
-        elif self.type == "url":
-            self.identifier = normalize_url(self.identifier)
-            if self.url is not None and normalize_url(self.url) != self.identifier:
-                raise ValueError("url must match the asset identifier")
-            self.url = self.identifier
-            parts = urlsplit(self.identifier)
-            host = parts.hostname
-            try:
-                address = ip_address(host)
-            except (TypeError, ValueError):
-                domain = normalize_domain(host)
-                if self.domain is not None and self.domain != domain:
-                    raise ValueError("domain must match the asset URL host")
-                self.domain = domain
-            else:
-                address_text = str(address)
-                if self.ip is not None and self.ip != address_text:
-                    raise ValueError("ip must match the asset URL host")
-                self.ip = address_text
-            if parts.port is not None:
-                if self.port is not None and self.port != parts.port:
-                    raise ValueError("port must match the asset URL port")
-                self.port = parts.port
         if self.method is not None:
             self.method = self.method.upper()
 
@@ -186,10 +269,6 @@ class AssetWrite(AssetDetails):
             identity_fields["root_domain"] = self.identifier
         if self.type == "ip":
             identity_fields["ip"] = self.identifier
-        if self.type == "cidr":
-            identity_fields["c_segment"] = self.identifier
-        if self.type == "url":
-            identity_fields["url"] = self.identifier
 
         for key, value in identity_fields.items():
             submitted = getattr(self, key)
@@ -202,6 +281,7 @@ class AssetWrite(AssetDetails):
         values = self.model_dump(exclude_unset=not reset_details)
         values.pop("identifier", None)
         values.pop("description", None)
+        values.pop("service_ip", None)
         values.pop("company_id", None)
         if company_id is not _UNSET:
             values["company_id"] = company_id
@@ -220,6 +300,11 @@ class AssetWrite(AssetDetails):
         return values
 
 
+class AssetBatch(RequestBody):
+    task_id: PositiveID | None = None
+    assets: list[dict]
+
+
 class AssetDelete(RequestBody):
     ids: Annotated[list[PositiveID], Field(min_length=1, max_length=500)]
 
@@ -227,11 +312,6 @@ class AssetDelete(RequestBody):
 class CompanyWrite(RequestBody):
     name: Label
     logo: Identifier | None = None
-
-
-class RelationWrite(RequestBody):
-    target_asset_id: PositiveID
-    relation: Label
 
 
 class ScopeWrite(RequestBody):
@@ -249,11 +329,78 @@ class ScopeWrite(RequestBody):
             self.value = normalize_network(self.value)
         elif self.kind == "url":
             self.value = normalize_url(self.value)
+        elif self.kind == "icp":
+            self.value = normalize_icp(self.value)
         else:
-            self.value = self.value.casefold()
+            self.value = normalize_keyword(self.value)
         return self
 
 
-class AssetLinkWrite(RequestBody):
-    source_summary: Label = ""
-    source_node_id: PositiveID | None = None
+class AssetScopeEntry(RequestBody):
+    kind: Literal["domain", "ip", "cidr", "icp", "keyword"]
+    value: Identifier
+
+    @model_validator(mode="after")
+    def normalize_value(self):
+        if self.kind == "domain":
+            self.value = normalize_domain(self.value)
+        elif self.kind == "ip":
+            self.value = normalize_ip(self.value)
+        elif self.kind == "cidr":
+            self.value = normalize_network(self.value)
+        elif self.kind == "icp":
+            self.value = normalize_icp(self.value)
+        else:
+            self.value = normalize_keyword(self.value)
+        return self
+
+
+class AssetAttach(RequestBody):
+    asset_ids: Annotated[list[PositiveID], Field(min_length=1, max_length=500)] | None = None
+    source_summary: Label | None = None
+    scope: Annotated[list[AssetScopeEntry | Identifier], Field(min_length=1, max_length=100)] | None = None
+
+    @model_validator(mode="after")
+    def validate_mode(self):
+        if self.scope is not None:
+            if self.asset_ids is not None:
+                raise ValueError("scope and asset_ids cannot be submitted together")
+        elif self.asset_ids is None or self.source_summary is None:
+            raise ValueError("asset_ids and source_summary are required")
+        return self
+
+    def scope_entries(self):
+        """Return one ``(asset, rule)`` pair per submitted scope entry.
+
+        Domain and IP entries create or reuse a global asset; CIDR, ICP and
+        keyword entries only write a task_scope rule. ARTEX applies the same
+        split in RegisterTaskAssetScopes.
+        """
+        entries = []
+        for index, entry in enumerate(self.scope or (), 1):
+            try:
+                if isinstance(entry, str):
+                    try:
+                        ip_address(entry)
+                    except ValueError:
+                        if "." not in entry or "/" in entry:
+                            raise ValueError("expected a domain name or IP address")
+                        asset = AssetWrite(type="root_domain", domain=entry)
+                        rule = {"kind": "root_domain", "domain": asset.domain}
+                    else:
+                        asset = AssetWrite(type="ip", ip=entry)
+                        rule = {"kind": "ip", "net": host_network(asset.ip)}
+                elif entry.kind == "domain":
+                    asset = AssetWrite(type="root_domain", domain=entry.value)
+                    rule = {"kind": "root_domain", "domain": asset.domain}
+                elif entry.kind == "ip":
+                    asset = AssetWrite(type="ip", ip=entry.value)
+                    rule = {"kind": "ip", "net": host_network(asset.ip)}
+                elif entry.kind == "cidr":
+                    asset, rule = None, {"kind": "cidr", "net": entry.value}
+                else:
+                    asset, rule = None, {"kind": entry.kind, "value": entry.value}
+            except ValueError as exc:
+                raise ValueError(f"scope entry {index}: expected a valid domain name or IP address") from exc
+            entries.append((asset, rule))
+        return entries
