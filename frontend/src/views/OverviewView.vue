@@ -20,14 +20,7 @@
         </dl>
       </section>
       <section class="card">
-        <h3>Agent 控制</h3>
-        <div class="row">
-          <button class="btn" :disabled="!isRunning || busy" @click="$emit('agent', 'goals')">拆解目标</button>
-          <button class="btn" :disabled="!isRunning || busy" @click="$emit('agent', 'plan')">规划一轮</button>
-          <button class="btn" :disabled="!isRunning || busy" @click="$emit('agent', 'round')">规划 + 执行</button>
-          <button class="btn primary" :disabled="!isRunning || busy" @click="$emit('agent', 'run')">自动运行</button>
-        </div>
-        <p class="small-text">Goals 拆解目标；Planner 规划 Intent；Round 执行一轮；Run 连续规划与执行。</p>
+        <h3>Intent 状态</h3>
         <div class="row">
           <span v-for="(value, key) in dashboard.intent_counts" :key="key" class="badge">{{ key }} {{ value }}</span>
           <span v-if="!Object.keys(dashboard.intent_counts || {}).length" class="muted small-text">暂无 Intent</span>
@@ -60,21 +53,21 @@
       <section class="card">
         <div class="section-head"><h2>Agent 事件</h2><span class="small-text">最近 12 条</span></div>
         <div class="timeline">
-          <div v-for="event in dashboard.events.slice(0, 12)" :key="event.id" class="timeline-item">
+          <div v-for="event in events.slice(0, 12)" :key="event.id" class="timeline-item">
             <time>{{ formatTime(event.created_at) }}<br><span class="small-text">{{ formatRelative(event.created_at) }}</span></time>
             <div><strong>{{ event.kind }}</strong><span>{{ eventPreview(event.payload) }}</span></div>
           </div>
-          <div v-if="!dashboard.events.length" class="empty">还没有 Agent 事件</div>
+          <div v-if="!events.length" class="empty">还没有 Agent 事件</div>
         </div>
       </section>
       <section class="card">
         <div class="section-head"><h2>运行记录</h2><span class="small-text">最近 5 次</span></div>
         <div class="timeline">
-          <div v-for="run in dashboard.runs" :key="run.id" class="timeline-item">
+          <div v-for="run in runs" :key="run.id" class="timeline-item">
             <time>{{ formatTime(run.started_at) }}</time>
             <div><strong>Run #{{ run.id }} <span class="badge" :class="statusClass(run.state)">{{ run.state }}</span></strong><span>轮次 {{ run.round_no }}/{{ run.max_rounds }} · worker {{ run.max_workers }}</span></div>
           </div>
-          <div v-if="!dashboard.runs.length" class="empty">还没有 Engine 运行记录</div>
+          <div v-if="!runs.length" class="empty">还没有 Engine 运行记录</div>
         </div>
       </section>
     </div>
@@ -96,9 +89,10 @@ export default {
   },
   computed: {
     task() { return this.dashboard.task; },
+    events() { return this.dashboard.events || []; },
+    runs() { return this.dashboard.runs || []; },
     environment() { return this.dashboard.environment || {}; },
     exploration() { return this.dashboard.exploration || null; },
-    isRunning() { return this.task.status === "running"; },
     assetCount() { return Object.values(this.dashboard.asset_counts || {}).reduce((sum, value) => sum + Number(value), 0); },
     intentCount() { return Object.values(this.dashboard.intent_counts || {}).reduce((sum, value) => sum + Number(value), 0); },
     findingCount() { return Object.values(this.dashboard.finding_counts || {}).reduce((sum, value) => sum + Number(value), 0); },

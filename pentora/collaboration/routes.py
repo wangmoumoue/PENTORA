@@ -12,7 +12,7 @@ from .enrichment import EnrichmentService
 from .mcp import MCPServerWrite, MCPService
 from .notifications import NotificationService
 from .reports import ReportService
-from .side_questions import SideQuestionService, SideQuestionWrite
+from .side_questions import SideQuestionService
 from .skills import SkillService, SkillWrite
 
 router = APIRouter(prefix="/api", tags=["Collaboration"])
@@ -66,16 +66,9 @@ def use_skill(skill_key: str, db: DB, task_id: Annotated[int, Query(ge=1)] | Non
 
 # Side questions ---------------------------------------------------------
 @router.get("/tasks/{task_id}/side-questions")
-def list_side_questions(task_id: ResourceID, request: Request, db: DB, after_id: Cursor = 0, limit: PageSize = 50):
-    return _call(lambda: SideQuestionService(db, getattr(request.app.state, "llm", None)).list(
+def list_side_questions(task_id: ResourceID, db: DB, after_id: Cursor = 0, limit: PageSize = 50):
+    return _call(lambda: SideQuestionService(db).list(
         task_id, after_id, limit,
-    ))
-
-
-@router.post("/tasks/{task_id}/side-questions", status_code=201, dependencies=JSON)
-def ask_side_question(task_id: ResourceID, body: SideQuestionWrite, request: Request, db: DB):
-    return _call(lambda: SideQuestionService(db, getattr(request.app.state, "llm", None)).ask(
-        task_id, body.question,
     ))
 
 

@@ -13,7 +13,6 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
 
-from .agents.routes import router as agent_router
 from .governance.routes import router as target_approval_router
 from .governance.targets import router as target_scope_router
 from .graphs.exploration.goals import router as goal_router
@@ -34,7 +33,7 @@ from .web.routes import router as platform_router
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
+def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         config = settings or Settings.load()
@@ -90,7 +89,6 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
     app.include_router(findings_router)
     app.include_router(target_approval_router)
     app.include_router(target_scope_router)
-    app.include_router(agent_router)
     app.include_router(collaboration_router)
     app.include_router(platform_router)
 

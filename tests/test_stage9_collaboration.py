@@ -6,9 +6,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from conftest import create_task
-from pentora.agents.llm_context import llm_call
-from pentora.agents.providers.base import LLMResponse
-from pentora.agents.providers.recording import RecordingProvider
 
 
 class _LabHandler(BaseHTTPRequestHandler):
@@ -38,13 +35,6 @@ def lab_url():
         thread.join(timeout=5)
 
 
-class _FakeProvider:
-    model = "fake-model"
-
-    def complete(self, system_prompt, user_prompt, tools=None):
-        return LLMResponse(content="fake", tool_calls=[])
-
-
 def test_skills_and_side_questions(client):
     skill = client.post("/api/skills", json={
         "key": "basic-recon",
@@ -60,14 +50,9 @@ def test_skills_and_side_questions(client):
     assert client.post(f"/api/tasks/{task['id']}/control", json={"action": "start"}).status_code == 200
     notifications = client.get(f"/api/notifications?task_id={task['id']}").json()
     assert any(item["kind"] == "task_status" for item in notifications)
-    question = client.post(
-        f"/api/tasks/{task['id']}/side-questions",
-        json={"question": "当前任务应该先做什么？"},
-    )
-    assert question.status_code == 201, question.text
-    assert question.json()["answer"]
-    listed = client.get(f"/api/tasks/{task['id']}/side-questions").json()
-    assert listed[0]["question"] == "当前任务应该先做什么？"
+    listed = client.get(f"/api/tasks/{task['id']}/side-questions")
+    assert listed.status_code == 200
+    assert listed.json() == []
 
 
 def test_report_archive_and_notifications(client):
@@ -133,18 +118,6 @@ def test_retester_reproduces_finding(client, lab_url):
     assert retest["verdict"] == "reproduced"
     retests = client.get(f"/api/tasks/{task['id']}/findings/{finding['id']}/retests").json()
     assert retests[0]["verdict"] == "reproduced"
-
-
-def test_llm_recorder(client):
-    task = create_task(client)
-    database = client.app.state.database
-    provider = RecordingProvider(database, _FakeProvider())
-    with llm_call(task["id"], "unit-test"):
-        assert provider.complete("system", "user").content == "fake"
-    calls = client.get(f"/api/llm/calls?task_id={task['id']}").json()
-    assert calls[0]["purpose"] == "unit-test"
-    assert calls[0]["status"] == "success"
-    assert calls[0]["model"] == "fake-model"
 
 
 def test_enrichment_job_and_mcp_local_registry(client, lab_url):

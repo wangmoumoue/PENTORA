@@ -1,6 +1,7 @@
 """Platform read models used by the PENTORA web UI."""
 
 from fastapi import APIRouter, Request
+from psycopg import sql
 
 from ..api import DB, Cursor, PageSize, ResourceID
 from ..tasks.models import TaskRecord
@@ -84,3 +85,24 @@ def task_timeline(task_id: ResourceID, db: DB, after_id: Cursor = 0, limit: Page
             ORDER BY a.id DESC LIMIT %s
             """, (task["exploration_id"], after_id, limit),
         ).fetchall()
+
+def _execution_history(db, task_id, table, after_id, limit):
+    with db.connect() as conn:
+        TaskService.read_task(conn, task_id)
+        exists = conn.execute("SELECT to_regclass(%s) AS relation", (table,)).fetchone()["relation"]
+        if exists is None:
+            return []
+        query = sql.SQL(
+            "SELECT * FROM {} WHERE task_id = %s AND id > %s ORDER BY id LIMIT %s"
+        ).format(sql.Identifier(table))
+        return conn.execute(query, (task_id, after_id, limit)).fetchall()
+
+
+@router.get("/tasks/{task_id}/agents/events")
+def task_agent_events(task_id: ResourceID, db: DB, after_id: Cursor = 0, limit: PageSize = 50):
+    return _execution_history(db, task_id, "agent_events", after_id, limit)
+
+
+@router.get("/tasks/{task_id}/agents/runs")
+def task_agent_runs(task_id: ResourceID, db: DB, after_id: Cursor = 0, limit: PageSize = 50):
+    return _execution_history(db, task_id, "agent_runs", after_id, limit)

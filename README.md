@@ -1,6 +1,6 @@
 # PENTORA
 
-PENTORA 是基于 Python 的自主化渗透测试 Agent 系统，也是 ARTEX 的 Python 实现。项目以 ARTEX 源码为行为和数据模型基准，当前实现覆盖本地文档《执行顺序》和《项目定位》第一至第十阶段：任务与环境配置、Asset Graph、Exploration Graph、信息收集与统一工具、执行安全控制、Agent Engine、Goals/Planner/Worker/Main Agent、安全检测与受控验证、Agent 协作增强和结果交付，以及 Web 操作界面与本地部署。任务授权范围既保留文本说明，也以结构化范围规则保存；`running` 表示任务已标记为启动。
+PENTORA 是 ARTEX 的 Python 实现。当前代码保留 PostgreSQL 初始化与迁移、任务数据与手工 API、Asset Graph、Exploration Graph 及其他手工模块。旧 Agent、Planner、Worker 和 Engine 的执行实现已移除。下文涉及旧执行链的阶段记录供参照。
 
 ## ARTEX 参考源码
 

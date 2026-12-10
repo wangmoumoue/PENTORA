@@ -24,7 +24,7 @@
           <div class="welcome-card">
             <span class="eyebrow">AUTONOMOUS PENTEST LAB</span>
             <h1>从授权目标到可追溯的发现</h1>
-            <p>创建任务、启动 Agent、观察 Planner 和 Worker 的探索过程，并在同一界面查看资产、发现项、证据和报告。</p>
+            <p>创建任务，查看资产、探索图、发现项、证据和报告。</p>
             <button class="btn primary" @click="showCreate = true">创建第一个任务</button>
           </div>
         </section>
@@ -60,7 +60,6 @@
               v-if="tab === 'overview'"
               :dashboard="dashboard"
               :busy="busy"
-              @agent="runAgent"
               @import-targets="importTargets"
             />
             <AssetsView
@@ -319,21 +318,6 @@ export default {
         this.selectedId = null;
         this.dashboard = null;
         await this.loadTasks();
-      } catch (error) {
-        this.notify(error.message, true);
-      } finally {
-        this.busy = false;
-      }
-    },
-    async runAgent(action) {
-      this.busy = true;
-      try {
-        const body = action === "run"
-          ? { max_rounds: 2, max_workers: 2, retries: 0 }
-          : action === "round" ? { max_workers: 2, retries: 0 } : {};
-        await api(`/tasks/${this.selectedId}/agents/${action}`, { method: "POST", body });
-        this.notify(`Agent ${action} 执行完成`);
-        await this.refreshSelected();
       } catch (error) {
         this.notify(error.message, true);
       } finally {
