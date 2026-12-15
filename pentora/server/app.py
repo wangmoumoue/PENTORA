@@ -12,23 +12,23 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
 
-from .governance.routes import router as target_approval_router
-from .governance.targets import router as target_scope_router
-from .graphs.exploration.goals import router as goal_router
-from .graphs.exploration.read_routes import router as exploration_read_router
-from .graphs.exploration.routes import router as exploration_router
-from .graphs.asset.routes import router as asset_graph_router
-from .collaboration.routes import router as collaboration_router
-from .config import Settings
-from .database import Database
-from .tasks.manager import TaskManager
-from .tasks.service import InvalidTransition, TaskNotFound
-from .evidence.routes import router as evidence_router
-from .findings.routes import router as findings_router
-from .tasks.categories import router as task_category_router
-from .tasks.routes import router as task_router
-from .tools.routes import router as offline_tools_router
-from .web.routes import router as platform_router
+from pentora.server.target_approvals import router as target_approval_router
+from pentora.server.targets import router as target_scope_router
+from pentora.server.goals import router as goal_router
+from pentora.server.exploration_read import router as exploration_read_router
+from pentora.server.exploration import router as exploration_router
+from pentora.server.assets import router as asset_graph_router
+from pentora.server.reports import router as collaboration_router
+from pentora.config import Settings
+from pentora.database import Database
+from pentora.tasks.manager import TaskManager
+from pentora.tasks.service import InvalidTransition, TaskNotFound
+from pentora.server.evidence import router as evidence_router
+from pentora.server.findings import router as findings_router
+from pentora.server.task_categories import router as task_category_router
+from pentora.server.tasks import router as task_router
+from pentora.server.tools import router as offline_tools_router
+from pentora.server.platform import router as platform_router
 
 logger = logging.getLogger(__name__)
 

@@ -2,8 +2,8 @@
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from ..api import DB, Cursor, PageSize, ResourceID, require_json
-from .reports import ReportService
+from pentora.server.api import DB, Cursor, PageSize, ResourceID, require_json
+from pentora.collaboration.reports import ReportService
 
 router = APIRouter(prefix="/api", tags=["Reports"])
 JSON = [Depends(require_json)]

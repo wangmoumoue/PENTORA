@@ -3,8 +3,8 @@
 from fastapi import APIRouter, Depends, HTTPException, Response
 from psycopg import errors
 
-from ..api import DB, Cursor, PageSize, ResourceID, require_json
-from ..graphs.common import Label, RequestBody
+from pentora.server.api import DB, Cursor, PageSize, ResourceID, require_json
+from pentora.graphs.common import Label, RequestBody
 
 router = APIRouter(prefix="/api/task-categories", tags=["Task Categories"])
 

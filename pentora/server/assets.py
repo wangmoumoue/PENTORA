@@ -7,20 +7,20 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from psycopg import errors
 
-from ...api import DB, MAX_ID, Cursor, PageSize, ResourceID, require_json
-from .attribution import resolve_asset_company
-from .coverage import coverage_graph, coverage_ledger, task_coverage
-from .dsl import compile_asset_dsl
-from .models import (
+from pentora.server.api import DB, MAX_ID, Cursor, PageSize, ResourceID, require_json
+from pentora.graphs.asset.attribution import resolve_asset_company
+from pentora.graphs.asset.coverage import coverage_graph, coverage_ledger, task_coverage
+from pentora.graphs.asset.dsl import compile_asset_dsl
+from pentora.graphs.asset.models import (
     AssetAttach, AssetBatch, AssetDelete, AssetRecord, AssetType, AssetWrite, CompanyScopeWrite,
     CompanyWrite, IntentAssetsResponse, TaskScopeWrite,
 )
-from .scope import (
+from pentora.graphs.asset.scope import (
     MANUAL_TASK_SCOPE_REASON, CompanyScopeValidationError, ScopeStore, add_company_scope,
     add_manual_task_scope, add_operator_task_scope, recompute_company_attribution,
     task_scope_record,
 )
-from .store import AssetStore
+from pentora.graphs.asset.store import AssetStore
 
 router = APIRouter(prefix="/api", tags=["Asset Graph"])
 JSON = [Depends(require_json)]

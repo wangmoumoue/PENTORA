@@ -4,8 +4,8 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from psycopg import errors, sql
 from psycopg.types.json import Jsonb
 
-from ...api import DB, Cursor, PageSize, ResourceID, require_json
-from .models import (
+from pentora.server.api import DB, Cursor, PageSize, ResourceID, require_json
+from pentora.graphs.exploration.models import (
     ActivityWrite,
     AnchorRecord,
     ConstraintWrite,
@@ -21,7 +21,7 @@ from .models import (
     NodeWrite,
 )
 
-from .queries import LOCAL_EDGES
+from pentora.graphs.exploration.queries import LOCAL_EDGES
 
 router = APIRouter(prefix="/api/tasks/{task_id}/exploration", tags=["Exploration Graph"])
 JSON = [Depends(require_json)]

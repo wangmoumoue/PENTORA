@@ -1,1 +1,0 @@
-"""PENTORA web platform."""

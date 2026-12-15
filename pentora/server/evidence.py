@@ -6,9 +6,9 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import Field
 
-from ..api import DB, MAX_ID, Cursor, PageSize, ResourceID, require_json
-from ..graphs.common import Description, Label, RequestBody
-from ..tasks.service import TaskService
+from pentora.server.api import DB, MAX_ID, Cursor, PageSize, ResourceID, require_json
+from pentora.graphs.common import Description, Label, RequestBody
+from pentora.tasks.service import TaskService
 
 router = APIRouter(prefix="/api", tags=["Evidence"])
 JSON = [Depends(require_json)]

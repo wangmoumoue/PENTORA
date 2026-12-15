@@ -4,7 +4,7 @@ from typing import Annotated
 
 from fastapi import Depends, HTTPException, Path, Query, Request
 
-from .database import Database
+from pentora.database import Database
 
 MAX_ID = 2**63 - 1
 ResourceID = Annotated[int, Path(ge=1, le=MAX_ID)]

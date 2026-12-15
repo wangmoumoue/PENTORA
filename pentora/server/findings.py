@@ -2,8 +2,8 @@
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from ..api import DB, Cursor, PageSize, ResourceID, require_json
-from .models import (
+from pentora.server.api import DB, Cursor, PageSize, ResourceID, require_json
+from pentora.findings.models import (
     FindingEvidenceWrite,
     FindingRetestWrite,
     FindingStatus,
@@ -12,8 +12,8 @@ from .models import (
     FindingWrite,
     VerificationStatus,
 )
-from .retester import Retester
-from .service import FindingService
+from pentora.findings.retester import Retester
+from pentora.findings.service import FindingService
 
 router = APIRouter(prefix="/api/tasks/{task_id}/findings", tags=["Findings"])
 JSON = [Depends(require_json)]

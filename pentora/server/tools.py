@@ -4,9 +4,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import StrictBool
 
-from ..api import DB, Cursor, PageSize, ResourceID, require_json
-from ..graphs.common import PositiveID, RequestBody
-from .executor import (
+from pentora.server.api import DB, Cursor, PageSize, ResourceID, require_json
+from pentora.graphs.common import PositiveID, RequestBody
+from pentora.tools.executor import (
     ToolArgumentsInvalid,
     ToolDisabled,
     ToolExecutionFailed,
@@ -17,7 +17,7 @@ from .executor import (
     ToolPolicyDenied,
     ToolScopeDenied,
 )
-from .registry import TOOLS
+from pentora.tools.registry import TOOLS
 
 router = APIRouter(prefix="/api", tags=["Tools"])
 JSON = [Depends(require_json)]

@@ -5,10 +5,10 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import Field
 
-from ..api import DB, Cursor, PageSize, ResourceID, require_json
-from ..graphs.common import Description, RequestBody
-from ..tasks.service import TaskService
-from .scope import review_asset_scope
+from pentora.server.api import DB, Cursor, PageSize, ResourceID, require_json
+from pentora.graphs.common import Description, RequestBody
+from pentora.tasks.service import TaskService
+from pentora.governance.scope import review_asset_scope
 
 router = APIRouter(prefix="/api/tasks/{task_id}/assets/{asset_id}", tags=["Target Approvals"])
 

@@ -3,9 +3,9 @@
 from fastapi import APIRouter, Request
 from psycopg import sql
 
-from ..api import DB, Cursor, PageSize, ResourceID
-from ..tasks.models import TaskRecord
-from ..tasks.service import TaskService
+from pentora.server.api import DB, Cursor, PageSize, ResourceID
+from pentora.tasks.models import TaskRecord
+from pentora.tasks.service import TaskService
 
 router = APIRouter(prefix="/api", tags=["Platform"])
 

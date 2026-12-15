@@ -15,7 +15,7 @@ from psycopg.conninfo import make_conninfo
 
 from pentora.config import Settings
 from pentora.database import Database
-from pentora.server import create_app
+from pentora.server.app import create_app
 
 
 def postgres_bin():

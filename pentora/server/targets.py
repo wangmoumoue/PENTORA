@@ -8,12 +8,12 @@ from pydantic import Field, ValidationError
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 
-from ..api import DB, ResourceID, require_json
-from ..graphs.asset.models import ScopeWrite
-from ..graphs.asset.scope import ScopeStore
-from ..graphs.common import Description, RequestBody
-from ..tasks.service import TaskService
-from .access import evaluate_targets, load_scope_rules, parse_target
+from pentora.server.api import DB, ResourceID, require_json
+from pentora.graphs.asset.models import ScopeWrite
+from pentora.graphs.asset.scope import ScopeStore
+from pentora.graphs.common import Description, RequestBody
+from pentora.tasks.service import TaskService
+from pentora.governance.access import evaluate_targets, load_scope_rules, parse_target
 
 router = APIRouter(prefix="/api/tasks", tags=["Target Scope"])
 

@@ -4,8 +4,9 @@
 
 ```text
 pentora/
-├── __main__.py — python -m pentora 的入口，读取配置并启动 Uvicorn。
-├── server.py — 创建 FastAPI 应用，初始化数据库和模型 provider，注册 Agent 路由。
+├── server/
+│   ├── __main__.py — 读取配置并启动 Uvicorn。
+│   └── app.py — 创建 FastAPI 应用，初始化数据库并注册 HTTP 路由。
 └── agents/
     ├── README.md — Agent 模块的现有说明。
     ├── __init__.py — 声明 agents Python 包。
@@ -50,4 +51,4 @@ pentora/
         └── rules.py — 定义基于规则的 Worker 策略。
 ```
 
-读 API 入口时，从 `server.py` 跳到 `agents/routes.py`，再跟 `agent_status()` 到 `AgentService.status()`。沿途记下 `task_id` 在哪里被读入，以及 `exploration_id` 从哪里取出。查 Agent 类定义时，直接打开 `main_agent.py`、`goals/agent.py`、`planner/planner.py` 或 `worker/worker.py`。
+读 API 入口时，从 `server/app.py` 跳到 `agents/routes.py`，再跟 `agent_status()` 到 `AgentService.status()`。沿途记下 `task_id` 在哪里被读入，以及 `exploration_id` 从哪里取出。查 Agent 类定义时，直接打开 `main_agent.py`、`goals/agent.py`、`planner/planner.py` 或 `worker/worker.py`。

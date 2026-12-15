@@ -4,7 +4,7 @@ from typing import Annotated
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
-from ..api import MAX_ID
+from pentora.server.api import MAX_ID
 
 
 def database_text(value: str) -> str:

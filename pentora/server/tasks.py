@@ -6,11 +6,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..api import MAX_ID, Cursor, PageSize, ResourceID, require_json
-from ..graphs.common import Label, PositiveID
-from .manager import TaskManager
-from .models import TaskRecord
-from .service import InvalidTransition, TaskNotFound
+from pentora.server.api import MAX_ID, Cursor, PageSize, ResourceID, require_json
+from pentora.graphs.common import Label, PositiveID
+from pentora.tasks.manager import TaskManager
+from pentora.tasks.models import TaskRecord
+from pentora.tasks.service import InvalidTransition, TaskNotFound
 
 router = APIRouter(prefix="/api/tasks", tags=["Tasks"])
 

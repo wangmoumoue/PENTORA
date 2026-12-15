@@ -2,11 +2,11 @@
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from ...api import DB, MAX_ID, ResourceID, require_json
-from ...tasks.models import rfc3339
-from ..common import RequestBody
-from .models import AssetNodeReferences
-from .queries import LOCAL_EDGES
+from pentora.server.api import DB, MAX_ID, ResourceID, require_json
+from pentora.tasks.models import rfc3339
+from pentora.graphs.common import RequestBody
+from pentora.graphs.exploration.models import AssetNodeReferences
+from pentora.graphs.exploration.queries import LOCAL_EDGES
 
 router = APIRouter(prefix="/api", tags=["Exploration Graph"])
 INHERITED_INTENT_STATES = {"done", "blocked", "exhausted", "stopped"}

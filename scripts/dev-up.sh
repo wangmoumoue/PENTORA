@@ -22,4 +22,4 @@ fi
 
 echo "PENTORA starting at http://127.0.0.1:8787"
 echo "API: http://127.0.0.1:8787/docs"
-exec .venv/bin/python -m pentora
+exec .venv/bin/python -m pentora.server

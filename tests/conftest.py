@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from pentora.config import Settings
-from pentora.server import create_app
+from pentora.server.app import create_app
 
 
 def _test_dsn():

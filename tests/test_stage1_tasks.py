@@ -1,7 +1,7 @@
 import json
 import logging
 
-from pentora.logging import JsonFormatter, TextFormatter
+from pentora.server.logging import JsonFormatter, TextFormatter
 
 
 def test_json_log_formatter_exposes_structured_fields():

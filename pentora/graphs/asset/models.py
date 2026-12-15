@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
-from ...api import MAX_ID
+from pentora.server.api import MAX_ID
 from ..common import Description, Label, PositiveID, RequestBody, database_text
 
 AssetType = Literal[

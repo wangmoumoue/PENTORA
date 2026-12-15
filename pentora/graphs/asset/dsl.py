@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 
-from ...api import MAX_ID
+from pentora.server.api import MAX_ID
 
 STRING_FIELDS = {
     field: field for field in (

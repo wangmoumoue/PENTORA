@@ -3,9 +3,9 @@
 from fastapi import APIRouter, Depends, Request
 from psycopg.types.json import Jsonb
 
-from ...api import DB, ResourceID, require_json
-from .models import GoalWrite
-from .routes import exploration, require_row
+from pentora.server.api import DB, ResourceID, require_json
+from pentora.graphs.exploration.models import GoalWrite
+from pentora.server.exploration import exploration, require_row
 
 router = APIRouter(prefix="/api/tasks/{task_id}/goals", tags=["Exploration Graph"])
 JSON = [Depends(require_json)]
