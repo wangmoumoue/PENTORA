@@ -4,7 +4,6 @@ import logging
 
 from psycopg.types.json import Jsonb
 
-from ..collaboration.notifications import NotificationService
 from ..tasks.service import TaskService
 from ..tools.executor import ToolError, ToolExecutor
 
@@ -71,9 +70,6 @@ class Retester:
                     RETURNING *
                     """, (finding_id, str(exc)[:1000], "受控复测执行失败", str(exc)[:4000]),
                 ).fetchone()
-            NotificationService(self.database).create(
-                task_id, "retest_failed", f"Finding {finding_id} 复测失败", str(exc)[:1000],
-            )
             return row
         detected = bool(result["result"].get("detected"))
         verdict = "reproduced" if detected else "fixed"
@@ -91,9 +87,6 @@ class Retester:
                     Jsonb(result["result"]), "复测完成", evidence,
                 ),
             ).fetchone()
-        NotificationService(self.database).create(
-            task_id, "retest", f"Finding {finding_id} 复测完成", f"verdict={verdict}",
-        )
         logger.info(
             "finding retest completed",
             extra={"task_id": task_id, "finding_id": finding_id, "verdict": verdict},

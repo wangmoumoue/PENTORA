@@ -1,15 +1,14 @@
 """FastAPI endpoints for the local task registry."""
 
+import asyncio
 import logging
-from contextlib import asynccontextmanager
-from pathlib import Path
+from contextlib import asynccontextmanager, suppress
 
 import psycopg
 from fastapi import FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
 
@@ -22,7 +21,8 @@ from .graphs.asset.routes import router as asset_graph_router
 from .collaboration.routes import router as collaboration_router
 from .config import Settings
 from .database import Database
-from .tasks.service import InvalidTransition, TaskNotFound, TaskService
+from .tasks.manager import TaskManager
+from .tasks.service import InvalidTransition, TaskNotFound
 from .evidence.routes import router as evidence_router
 from .findings.routes import router as findings_router
 from .tasks.categories import router as task_category_router
@@ -33,7 +33,7 @@ from .web.routes import router as platform_router
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, engine=None, agent=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         config = settings or Settings.load()
@@ -41,9 +41,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         await run_in_threadpool(database.initialize)
         app.state.database = database
-        app.state.tasks = TaskService(database)
-        logger.info("PostgreSQL ready with the ARTEX schema")
-        yield
+        manager = TaskManager(database, engine=engine, agent=agent)
+        app.state.tasks = manager
+        await run_in_threadpool(manager.recover)
+        logger.info("PostgreSQL ready with the PENTORA schema")
+
+        async def reconcile_tasks():
+            while True:
+                await asyncio.sleep(1)
+                try:
+                    await run_in_threadpool(manager.reconcile)
+                except psycopg.Error:
+                    logger.exception("task reconciliation failed")
+
+        reconciliation = asyncio.create_task(reconcile_tasks())
+        try:
+            yield
+        finally:
+            reconciliation.cancel()
+            with suppress(asyncio.CancelledError):
+                await reconciliation
 
     app = FastAPI(title="PENTORA", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
@@ -91,12 +108,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(target_scope_router)
     app.include_router(collaboration_router)
     app.include_router(platform_router)
-
-    web_dir = Path(__file__).parent.parent / "frontend" / "dist"
-    app.mount("/ui", StaticFiles(directory=web_dir, html=True), name="ui")
-
-    @app.get("/", include_in_schema=False)
-    def index():
-        return RedirectResponse("/ui/")
 
     return app

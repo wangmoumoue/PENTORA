@@ -41,9 +41,9 @@ def list_assets(data: ListAssetsInput):
     with runtime.database.connect() as conn:
         rows = conn.execute(
             """
-            SELECT a.id, a.type, a.identifier, a.description
+            SELECT a.id, a.type, COALESCE(a.url, a.domain, a.ip, a.c_segment::text) AS identifier, a.description
             FROM task_asset_links l
-            JOIN asset_api_records a ON a.id = l.asset_id
+            JOIN assets a ON a.id = l.asset_id
             WHERE l.task_id = %s AND (%s::text IS NULL OR a.type = %s)
             ORDER BY a.id LIMIT %s
             """, (runtime.task_id, data.kind, data.kind, data.limit),

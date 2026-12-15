@@ -1,4 +1,4 @@
-"""PostgreSQL connections and startup schema migrations."""
+"""PostgreSQL connections and PENTORA schema initialization."""
 
 from hashlib import sha256
 from pathlib import Path
@@ -6,9 +6,14 @@ from pathlib import Path
 import psycopg
 from psycopg.rows import dict_row
 
-ARTEX_SCHEMA_LOCK = 7337741001
-ARTEX_SQL = Path(__file__).with_name("artex_sql")
-ARTEX_LEDGER_COLUMNS = {"version", "name", "checksum", "applied_at"}
+SCHEMA_LOCK = 7337741001
+SCHEMA_SQL = Path(__file__).with_name("pentora_sql")
+CORE_VERSION = 32
+PREVIOUS_CORE_VERSION = 31
+PREVIOUS_CORE_CHECKSUM = "a94bed63a3e18042d36e095fb1a0b3db07c30c11e84f14857add010c83c080b3"
+CORE_NAME = "pentora_core"
+LEGACY_COLUMNS = {"version", "applied_at"}
+LEDGER_COLUMNS = LEGACY_COLUMNS | {"name", "checksum"}
 
 
 class Database:
@@ -16,13 +21,21 @@ class Database:
         self.dsn = dsn
 
     def connect(self):
-        # Exiting the connection context commits on success and rolls back on error.
         return psycopg.connect(self.dsn, connect_timeout=5, row_factory=dict_row)
 
     def initialize(self):
-        """Initialize or verify the pinned ARTEX schema."""
+        """Initialize an empty database or verify its PENTORA migration ledger."""
+        self._initialize(upgrade=False)
+
+    def upgrade_to_core(self):
+        """Apply the current schema to a supported legacy database."""
+        self._initialize(upgrade=True)
+
+    def _initialize(self, *, upgrade):
+        baseline = (SCHEMA_SQL / "schema.sql").read_text(encoding="utf-8")
+        checksum = sha256(baseline.encode()).hexdigest()
         with self.connect() as conn:
-            conn.execute("SELECT pg_advisory_xact_lock(%s)", (ARTEX_SCHEMA_LOCK,))
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (SCHEMA_LOCK,))
             conn.execute("SET LOCAL search_path TO public")
             columns = {
                 row["column_name"]
@@ -31,56 +44,50 @@ class Database:
                     WHERE table_schema = 'public' AND table_name = 'schema_migrations'
                 """)
             }
-            if columns and columns != ARTEX_LEDGER_COLUMNS:
-                raise RuntimeError("database has a non-ARTEX migration ledger; initialize with an empty database")
             if not columns:
-                existing = conn.execute("""
-                    SELECT EXISTS (
-                        SELECT 1 FROM pg_tables WHERE schemaname = 'public'
-                    ) AS present
-                """).fetchone()["present"]
-                if existing:
+                if conn.execute("SELECT 1 FROM pg_tables WHERE schemaname = 'public' LIMIT 1").fetchone():
                     raise RuntimeError("cannot initialize a database that has tables but no migration ledger")
-                conn.execute((ARTEX_SQL / "schema.sql").read_text(encoding="utf-8"))
+                conn.execute("SET LOCAL check_function_bodies TO false")
+                conn.execute(baseline)
                 conn.execute("""
                     CREATE TABLE schema_migrations (
-                        version INTEGER PRIMARY KEY,
-                        name TEXT,
-                        checksum TEXT,
-                        applied_at TIMESTAMPTZ DEFAULT now()
+                        version integer PRIMARY KEY,
+                        name text,
+                        checksum text,
+                        applied_at timestamptz NOT NULL DEFAULT now()
                     )
                 """)
-            self._apply_artex(conn)
-
-    @staticmethod
-    def _apply_artex(conn):
-        files = {
-            int(path.name.split("_", 1)[0]): path
-            for path in sorted((ARTEX_SQL / "migrations").glob("*.sql"))
-        }
-        if list(files) != list(range(1, 30)):
-            raise RuntimeError("pinned ARTEX migrations 0001–0029 are incomplete")
-        applied = {
-            row["version"]: row
-            for row in conn.execute("SELECT version, name, checksum FROM schema_migrations")
-        }
-        if applied.keys() - files.keys():
-            raise RuntimeError("database contains unsupported ARTEX schema migrations")
-        latest = max(applied, default=0)
-        for version, path in files.items():
-            content = path.read_bytes().replace(b"\r\n", b"\n")
-            checksum = sha256(content).hexdigest()
-            if version in applied:
-                # ARTEX hashes the checkout bytes. Older local ledgers used CRLF.
-                windows_checksum = sha256(content.replace(b"\n", b"\r\n")).hexdigest()
-                row = applied[version]
-                if row["name"] != path.name or row["checksum"] not in {checksum, windows_checksum}:
-                    raise RuntimeError(f"schema migration {version:04d} differs from the pinned ARTEX revision")
-                continue
-            if version < latest:
-                raise RuntimeError(f"schema migration {version:04d} is missing from the database ledger")
-            conn.execute(content.decode("utf-8"))
+            else:
+                applied = {
+                    row["version"]: row for row in conn.execute("SELECT * FROM schema_migrations")
+                }
+                if CORE_VERSION in applied:
+                    core = applied[CORE_VERSION]
+                    if max(applied) != CORE_VERSION or core.get("name") != CORE_NAME or core.get("checksum") != checksum:
+                        raise RuntimeError("database migration ledger differs from the PENTORA MVP baseline")
+                    return
+                if not upgrade:
+                    raise RuntimeError("legacy database requires an explicit PENTORA MVP schema upgrade")
+                if PREVIOUS_CORE_VERSION in applied:
+                    previous = applied[PREVIOUS_CORE_VERSION]
+                    if (
+                        max(applied) != PREVIOUS_CORE_VERSION
+                        or previous.get("name") != CORE_NAME
+                        or previous.get("checksum") != PREVIOUS_CORE_CHECKSUM
+                    ):
+                        raise RuntimeError("database migration ledger differs from the previous PENTORA baseline")
+                else:
+                    if columns == LEGACY_COLUMNS and set(applied) == set(range(1, 31)):
+                        conn.execute("ALTER TABLE schema_migrations ADD COLUMN name text, ADD COLUMN checksum text")
+                        migration = "upgrade_legacy.sql"
+                    elif columns == LEDGER_COLUMNS and set(applied) == set(range(1, 30)):
+                        migration = "upgrade_pentora.sql"
+                    else:
+                        raise RuntimeError("unsupported legacy migration ledger")
+                    conn.execute((SCHEMA_SQL / "prune.sql").read_text(encoding="utf-8"))
+                    conn.execute((SCHEMA_SQL / migration).read_text(encoding="utf-8"))
+                conn.execute((SCHEMA_SQL / "trim_columns.sql").read_text(encoding="utf-8"))
             conn.execute(
                 "INSERT INTO schema_migrations (version, name, checksum) VALUES (%s, %s, %s)",
-                (version, path.name, checksum),
+                (CORE_VERSION, CORE_NAME, checksum),
             )

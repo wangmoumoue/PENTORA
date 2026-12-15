@@ -38,9 +38,7 @@ TASK_SELECT = """
                SELECT min(child.id)::text
                FROM task_relations relation
                JOIN tasks child ON child.id = relation.task_id AND child.deleted_at IS NULL
-               LEFT JOIN task_archives pending ON pending.task_id = child.id
                WHERE relation.source_task_id = t.id
-                 AND (pending.id IS NULL OR pending.state NOT IN ('archive_queued', 'archiving'))
            ) AS archive_blocked_by_task_id,
            ARRAY(
                SELECT chain.profile_id FROM task_llm_profiles chain

@@ -1,2 +1,1 @@
-pentora/artex_sql/**/*.sql text eol=lf
-pentora/artex_sql/schema.sql text eol=lf
+pentora/pentora_sql/**/*.sql text eol=lf

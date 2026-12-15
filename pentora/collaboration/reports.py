@@ -1,6 +1,5 @@
 """Markdown report generation from task, asset, exploration and evidence data."""
 
-from .notifications import NotificationService
 from ..tasks.service import TaskService
 
 
@@ -18,7 +17,7 @@ class ReportService:
         ).fetchall()
         assets = conn.execute(
             """
-            SELECT a.* FROM task_asset_links l JOIN asset_api_records a ON a.id = l.asset_id
+            SELECT a.* FROM task_asset_links l JOIN assets a ON a.id = l.asset_id
             WHERE l.task_id = %s ORDER BY a.id
             """, (task_id,),
         ).fetchall()
@@ -59,7 +58,7 @@ class ReportService:
                 f"# PENTORA 任务报告：{task['name'] or task['id']}",
                 "",
                 f"- 任务 ID：{task['id']}",
-                f"- 目标：{task['goal']}",
+                f"- 目标：{task['description']}",
                 f"- 状态：{task['status']}",
                 f"- 环境：{environment['environment'] if environment else ''}",
                 "",
@@ -109,9 +108,6 @@ class ReportService:
                 "INSERT INTO task_reports (task_id, format, content) VALUES (%s, 'markdown', %s) RETURNING *",
                 (task_id, content),
             ).fetchone()
-        NotificationService(self.database).create(
-            task_id, "report", f"任务 {task_id} 报告已生成", f"report_id={report['id']}",
-        )
         return report
 
     def list(self, task_id, after_id=0, limit=20):

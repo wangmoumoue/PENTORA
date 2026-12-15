@@ -83,7 +83,7 @@ def test_graph_operations_remain_consistent_after_postgres_restart(standalone_ar
                 (SELECT count(*) FROM pg_indexes WHERE schemaname = 'public') AS indexes,
                 (SELECT count(*) FROM schema_migrations) AS migrations
         """).fetchone()
-        assert counts == {"tables": 74, "fields": 796, "indexes": 230, "migrations": 29}
+        assert counts == {"tables": 36, "fields": 333, "indexes": 123, "migrations": 1}
         migration_rows = conn.execute(
             "SELECT version, name, checksum, applied_at FROM schema_migrations ORDER BY version",
         ).fetchall()
@@ -172,7 +172,7 @@ def test_old_migration_ledger_is_rejected_without_changes(standalone_artex):
         """)
         conn.execute("INSERT INTO schema_migrations (version) VALUES (30)")
 
-    with pytest.raises(RuntimeError, match="non-ARTEX migration ledger"):
+    with pytest.raises(RuntimeError, match="explicit PENTORA MVP schema upgrade"):
         database.initialize()
 
     with database.connect() as conn:

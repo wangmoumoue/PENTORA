@@ -6,10 +6,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..api import Cursor, PageSize, ResourceID, require_json
+from ..api import MAX_ID, Cursor, PageSize, ResourceID, require_json
 from ..graphs.common import Label, PositiveID
+from .manager import TaskManager
 from .models import TaskRecord
-from .service import TaskNotFound, TaskService
+from .service import InvalidTransition, TaskNotFound
 
 router = APIRouter(prefix="/api/tasks", tags=["Tasks"])
 
@@ -29,6 +30,7 @@ class TaskCreate(BaseModel):
     plan_quiet_mode: bool = True
     coverage_enabled: bool = True
     target_gate: bool = False
+    seed_first_intent: bool = False
     parent_ref: Label | None = None
 
 
@@ -45,14 +47,14 @@ class TaskUpdate(BaseModel):
 class TaskControl(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["start", "pause", "resume", "stop"]
+    action: Literal["start", "pause", "resume", "resume_planning", "stop"]
 
 
-def task_service(request: Request) -> TaskService:
+def task_service(request: Request) -> TaskManager:
     return request.app.state.tasks
 
 
-Tasks = Annotated[TaskService, Depends(task_service)]
+Tasks = Annotated[TaskManager, Depends(task_service)]
 
 
 @router.post("", status_code=201, dependencies=[Depends(require_json)])
@@ -82,6 +84,44 @@ def list_tasks(request: Request, tasks: Tasks, company: str = ""):
     }
 
 
+class TaskBatchControl(BaseModel):
+    task_ids: list[str]
+    action: str
+
+
+@router.post("/control/batch", dependencies=[Depends(require_json)])
+def batch_control_tasks(body: TaskBatchControl, tasks: Tasks):
+    if body.action not in ("pause", "resume"):
+        return JSONResponse({"error": "action must be pause|resume"}, status_code=400)
+    ids = {}
+    for raw in body.task_ids:
+        key = raw.strip()
+        digits = key.removeprefix("+")
+        valid = digits.isascii() and digits.isdecimal() and len(digits.lstrip("0")) <= 19
+        value = int(digits.lstrip("0") or "0") if valid else 0
+        task_id = value if 0 < value <= MAX_ID else None
+        ids[str(task_id) if task_id is not None else key] = task_id
+    if not 1 <= len(ids) <= 100:
+        return JSONResponse({"error": "task_ids count must be 1-100"}, status_code=400)
+    items = []
+    for key, task_id in ids.items():
+        item = {"id": key, "ok": False}
+        if task_id is None:
+            item["error"] = "bad task id"
+        else:
+            try:
+                task = tasks.control(task_id, body.action)
+                item.update(ok=True, status="queued" if task["queued"] else task["status"])
+                if task["queued"]:
+                    item["queued"] = True
+            except TaskNotFound:
+                item["error"] = "task not found"
+            except InvalidTransition as exc:
+                item["error"] = str(exc)
+        items.append(item)
+    return {"items": items}
+
+
 @router.get("/{task_id}")
 def get_task(task_id: ResourceID, tasks: Tasks):
     try:
@@ -92,6 +132,20 @@ def get_task(task_id: ResourceID, tasks: Tasks):
 @router.post("/{task_id}/control", dependencies=[Depends(require_json)], response_model=TaskRecord, response_model_exclude_none=True)
 def control_task(task_id: ResourceID, body: TaskControl, tasks: Tasks):
     return tasks.control(task_id, body.action)
+
+
+class TaskExtend(BaseModel):
+    seconds: int
+
+
+@router.post("/{task_id}/extend", dependencies=[Depends(require_json)])
+def extend_task(task_id: ResourceID, body: TaskExtend, tasks: Tasks):
+    if not 1 <= body.seconds <= 3600:
+        return JSONResponse({"error": "seconds must be between 1 and 3600"}, status_code=400)
+    try:
+        return tasks.extend(task_id, body.seconds)
+    except InvalidTransition as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
 
 
 @router.get("/{task_id}/activity")

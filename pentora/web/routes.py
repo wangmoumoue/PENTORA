@@ -21,7 +21,6 @@ def system_info(request: Request, db: DB):
                 UNION ALL SELECT 'assets', count(*) FROM assets
                 UNION ALL SELECT 'findings', count(*) FROM findings
                 UNION ALL SELECT 'tools', count(*) FROM tools
-                UNION ALL SELECT 'mcp_servers', count(*) FROM mcp_servers
                 """
             )
         }
@@ -35,7 +34,6 @@ def system_info(request: Request, db: DB):
             "enabled": provider is not None,
             "model": getattr(provider, "model", None) if provider is not None else None,
         },
-        "ui": "/ui/",
         "docs": "/docs",
     }
 
