@@ -125,8 +125,6 @@ def task_dto(task, metrics=None, planning=None):
         "plan_quiet_mode": bool(task["plan_quiet_mode"]),
         "target_gate": bool(task["target_gate"]),
     }
-    if task.get("archive_blocked_by_task_id") is not None:
-        dto["archive_blocked_by_task_id"] = task["archive_blocked_by_task_id"]
     if task["category_id"] is not None:
         dto["category_id"] = task["category_id"]
     if task["category_name"]:

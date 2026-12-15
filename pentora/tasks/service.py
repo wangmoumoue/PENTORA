@@ -34,12 +34,6 @@ TASK_SELECT = """
                  AND scope.company_id IS NOT NULL
                ORDER BY scope.id
            ) AS company_ids,
-           (
-               SELECT min(child.id)::text
-               FROM task_relations relation
-               JOIN tasks child ON child.id = relation.task_id AND child.deleted_at IS NULL
-               WHERE relation.source_task_id = t.id
-           ) AS archive_blocked_by_task_id,
            ARRAY(
                SELECT chain.profile_id FROM task_llm_profiles chain
                WHERE chain.task_id = t.id
