@@ -1,10 +1,20 @@
-"""Task scope matching shared by import, review and tool execution."""
+"""Task scope matching for manual import and review."""
 
+from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
+from typing import Literal
 from urllib.parse import urlsplit
 
 from ..graphs.asset.models import normalize_domain, normalize_ip, normalize_network, normalize_url
-from ..tools.base import Target
+
+
+TargetKind = Literal["domain", "ip", "cidr", "url"]
+
+
+@dataclass(frozen=True)
+class Target:
+    kind: TargetKind
+    value: str
 
 
 def parse_target(value):

@@ -12,7 +12,6 @@ from pentora.findings.models import (
     FindingWrite,
     VerificationStatus,
 )
-from pentora.findings.retester import Retester
 from pentora.findings.service import FindingService
 
 router = APIRouter(prefix="/api/tasks/{task_id}/findings", tags=["Findings"])
@@ -70,11 +69,6 @@ def list_evidence(task_id: ResourceID, finding_id: ResourceID, db: DB, after_id:
 @router.post("/{finding_id}/evidence", status_code=201, dependencies=JSON)
 def bind_evidence(task_id: ResourceID, finding_id: ResourceID, body: FindingEvidenceWrite, db: DB):
     return _call(lambda: service(db).bind_evidence(task_id, finding_id, body))
-
-
-@router.post("/{finding_id}/retest")
-def run_retest(task_id: ResourceID, finding_id: ResourceID, db: DB):
-    return _call(lambda: Retester(db).run(task_id, finding_id))
 
 
 @router.get("/{finding_id}/retests")

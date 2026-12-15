@@ -5,7 +5,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 if [ ! -f config.json ]; then
   cp config.example.json config.json
-  echo "created config.json from config.example.json; add your DeepSeek key to enable LLM mode"
+  echo "created config.json from config.example.json"
 fi
 
 if ! command -v docker >/dev/null 2>&1; then

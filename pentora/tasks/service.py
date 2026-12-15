@@ -369,6 +369,32 @@ class TaskService:
         )
         return task
 
+    def extend(self, task_id, seconds):
+        with self.database.connect() as conn:
+            task = self.read_task(conn, task_id, lock=True)
+            if task["status"] in ("done", "failed", "timeout"):
+                raise InvalidTransition("cannot extend a terminal task")
+            if task["timeout_seconds"] <= 0:
+                raise InvalidTransition(
+                    "task has no timeout configured (timeout_seconds=0); cannot extend an unbounded task"
+                )
+            row = conn.execute(
+                """
+                UPDATE tasks SET timeout_seconds = timeout_seconds + %(seconds)s,
+                  deadline_at = CASE
+                    WHEN deadline_at IS NOT NULL
+                      THEN greatest(deadline_at, now()) + make_interval(secs => %(seconds)s)
+                    WHEN first_run_at IS NOT NULL THEN now() + make_interval(secs => %(seconds)s)
+                  END
+                WHERE id = %(id)s RETURNING timeout_seconds, deadline_at
+                """, {"id": task_id, "seconds": seconds},
+            ).fetchone()
+        deadline = int(row["deadline_at"].timestamp()) if row["deadline_at"] else 0
+        return {
+            "id": str(task_id), "added_seconds": seconds, "timeout_seconds": row["timeout_seconds"],
+            "deadline_at": deadline, "remaining_seconds": max(0, deadline - int(utc_now().timestamp())),
+        }
+
     def activity(self, task_id, after_id, limit):
         with self.database.connect() as conn:
             task = self.read_task(conn, task_id)

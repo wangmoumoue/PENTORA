@@ -4,7 +4,7 @@ PENTORA 是一个面向授权实验环境的安全测试与证据审计平台。
 
 ## MVP 范围
 
-以下是 [PENTORA.md](PENTORA.md) 定义的交付目标。当前可用的交互入口是 FastAPI 提供的 HTTP API 和接口文档。
+以下是 [PENTORA.md](PENTORA.md) 定义的交付目标。当前代码提供手工 HTTP API、资产图和探索图，包含启动和持久化所需的基础设施。
 
 | 模块 | MVP 目标 |
 | --- | --- |

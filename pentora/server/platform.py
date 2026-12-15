@@ -1,7 +1,6 @@
-"""Platform read models used by the PENTORA web UI."""
+"""System and manual task read APIs."""
 
-from fastapi import APIRouter, Request
-from psycopg import sql
+from fastapi import APIRouter
 
 from pentora.server.api import DB, Cursor, PageSize, ResourceID
 from pentora.tasks.models import TaskRecord
@@ -11,7 +10,7 @@ router = APIRouter(prefix="/api", tags=["Platform"])
 
 
 @router.get("/system")
-def system_info(request: Request, db: DB):
+def system_info(db: DB):
     with db.connect() as conn:
         migration = conn.execute("SELECT max(version) AS version FROM schema_migrations").fetchone()["version"]
         counts = {
@@ -20,20 +19,14 @@ def system_info(request: Request, db: DB):
                 SELECT 'tasks' AS name, count(*) AS count FROM tasks WHERE deleted_at IS NULL
                 UNION ALL SELECT 'assets', count(*) FROM assets
                 UNION ALL SELECT 'findings', count(*) FROM findings
-                UNION ALL SELECT 'tools', count(*) FROM tools
                 """
             )
         }
-    provider = getattr(request.app.state, "llm", None)
     return {
         "name": "PENTORA",
         "version": "0.10.0",
         "migration": migration,
         "counts": counts,
-        "llm": {
-            "enabled": provider is not None,
-            "model": getattr(provider, "model", None) if provider is not None else None,
-        },
         "docs": "/docs",
     }
 
@@ -45,12 +38,6 @@ def task_dashboard(task_id: ResourceID, db: DB):
         finding_counts = {
             row["status"]: row["count"] for row in conn.execute(
                 "SELECT status, count(*) AS count FROM findings WHERE task_id = %s GROUP BY status",
-                (task_id,),
-            )
-        }
-        usage_counts = {
-            row["tool_key"]: row["count"] for row in conn.execute(
-                "SELECT tool_key, count(*) AS count FROM tool_usage WHERE task_id = %s GROUP BY tool_key",
                 (task_id,),
             )
         }
@@ -67,7 +54,6 @@ def task_dashboard(task_id: ResourceID, db: DB):
         **context,
         "asset_counts": context["assets"]["by_type"],
         "finding_counts": finding_counts,
-        "tool_usage_counts": usage_counts,
         "intent_counts": intent_counts,
     }
 
@@ -83,24 +69,3 @@ def task_timeline(task_id: ResourceID, db: DB, after_id: Cursor = 0, limit: Page
             ORDER BY a.id DESC LIMIT %s
             """, (task["exploration_id"], after_id, limit),
         ).fetchall()
-
-def _execution_history(db, task_id, table, after_id, limit):
-    with db.connect() as conn:
-        TaskService.read_task(conn, task_id)
-        exists = conn.execute("SELECT to_regclass(%s) AS relation", (table,)).fetchone()["relation"]
-        if exists is None:
-            return []
-        query = sql.SQL(
-            "SELECT * FROM {} WHERE task_id = %s AND id > %s ORDER BY id LIMIT %s"
-        ).format(sql.Identifier(table))
-        return conn.execute(query, (task_id, after_id, limit)).fetchall()
-
-
-@router.get("/tasks/{task_id}/agents/events")
-def task_agent_events(task_id: ResourceID, db: DB, after_id: Cursor = 0, limit: PageSize = 50):
-    return _execution_history(db, task_id, "agent_events", after_id, limit)
-
-
-@router.get("/tasks/{task_id}/agents/runs")
-def task_agent_runs(task_id: ResourceID, db: DB, after_id: Cursor = 0, limit: PageSize = 50):
-    return _execution_history(db, task_id, "agent_runs", after_id, limit)

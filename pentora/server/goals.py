@@ -1,6 +1,6 @@
 """Manual goal records stored as exploration nodes."""
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends
 from psycopg.types.json import Jsonb
 
 from pentora.server.api import DB, ResourceID, require_json
@@ -36,7 +36,7 @@ def list_goals(task_id: ResourceID, db: DB):
 
 
 @router.post("", dependencies=JSON)
-def add_goal(task_id: ResourceID, body: GoalWrite, db: DB, request: Request):
+def add_goal(task_id: ResourceID, body: GoalWrite, db: DB):
     with db.connect() as conn:
         exp_id = exploration(conn, task_id, lock=True)["id"]
         row = conn.execute(
@@ -54,12 +54,11 @@ def add_goal(task_id: ResourceID, body: GoalWrite, db: DB, request: Request):
             ON CONFLICT DO NOTHING
             """, (row["id"], exp_id),
         )
-    request.app.state.tasks.goal_changed(task_id)
     return goal_response(row)
 
 
 @router.patch("/{goal_id}", dependencies=JSON)
-def edit_goal(task_id: ResourceID, goal_id: ResourceID, body: GoalWrite, db: DB, request: Request):
+def edit_goal(task_id: ResourceID, goal_id: ResourceID, body: GoalWrite, db: DB):
     with db.connect() as conn:
         exp_id = exploration(conn, task_id)["id"]
         row = require_row(conn.execute(
@@ -68,7 +67,6 @@ def edit_goal(task_id: ResourceID, goal_id: ResourceID, body: GoalWrite, db: DB,
             WHERE exploration_id = %s AND id = %s AND kind = 'goal' RETURNING *
             """, (Jsonb(body.payload()), exp_id, goal_id),
         ).fetchone(), "goal")
-    request.app.state.tasks.goal_changed(task_id)
     return goal_response(row)
 
 

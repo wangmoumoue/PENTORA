@@ -1,8 +1,7 @@
 """FastAPI endpoints for the local task registry."""
 
-import asyncio
 import logging
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 
 import psycopg
 from fastapi import FastAPI, Request
@@ -18,22 +17,19 @@ from pentora.server.goals import router as goal_router
 from pentora.server.exploration_read import router as exploration_read_router
 from pentora.server.exploration import router as exploration_router
 from pentora.server.assets import router as asset_graph_router
-from pentora.server.reports import router as collaboration_router
 from pentora.config import Settings
 from pentora.database import Database
-from pentora.tasks.manager import TaskManager
-from pentora.tasks.service import InvalidTransition, TaskNotFound
+from pentora.tasks.service import InvalidTransition, TaskNotFound, TaskService
 from pentora.server.evidence import router as evidence_router
 from pentora.server.findings import router as findings_router
 from pentora.server.task_categories import router as task_category_router
 from pentora.server.tasks import router as task_router
-from pentora.server.tools import router as offline_tools_router
 from pentora.server.platform import router as platform_router
 
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None, *, engine=None, agent=None) -> FastAPI:
+def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         config = settings or Settings.load()
@@ -41,26 +37,9 @@ def create_app(settings: Settings | None = None, *, engine=None, agent=None) -> 
 
         await run_in_threadpool(database.initialize)
         app.state.database = database
-        manager = TaskManager(database, engine=engine, agent=agent)
-        app.state.tasks = manager
-        await run_in_threadpool(manager.recover)
+        app.state.tasks = TaskService(database)
         logger.info("PostgreSQL ready with the PENTORA schema")
-
-        async def reconcile_tasks():
-            while True:
-                await asyncio.sleep(1)
-                try:
-                    await run_in_threadpool(manager.reconcile)
-                except psycopg.Error:
-                    logger.exception("task reconciliation failed")
-
-        reconciliation = asyncio.create_task(reconcile_tasks())
-        try:
-            yield
-        finally:
-            reconciliation.cancel()
-            with suppress(asyncio.CancelledError):
-                await reconciliation
+        yield
 
     app = FastAPI(title="PENTORA", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
@@ -101,12 +80,10 @@ def create_app(settings: Settings | None = None, *, engine=None, agent=None) -> 
     app.include_router(exploration_router)
     app.include_router(exploration_read_router)
     app.include_router(goal_router)
-    app.include_router(offline_tools_router)
     app.include_router(evidence_router)
     app.include_router(findings_router)
     app.include_router(target_approval_router)
     app.include_router(target_scope_router)
-    app.include_router(collaboration_router)
     app.include_router(platform_router)
 
     return app

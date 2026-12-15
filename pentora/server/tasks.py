@@ -8,9 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from pentora.server.api import MAX_ID, Cursor, PageSize, ResourceID, require_json
 from pentora.graphs.common import Label, PositiveID
-from pentora.tasks.manager import TaskManager
 from pentora.tasks.models import TaskRecord
-from pentora.tasks.service import InvalidTransition, TaskNotFound
+from pentora.tasks.service import InvalidTransition, TaskNotFound, TaskService
 
 router = APIRouter(prefix="/api/tasks", tags=["Tasks"])
 
@@ -30,7 +29,6 @@ class TaskCreate(BaseModel):
     plan_quiet_mode: bool = True
     coverage_enabled: bool = True
     target_gate: bool = False
-    seed_first_intent: bool = False
     parent_ref: Label | None = None
 
 
@@ -47,14 +45,14 @@ class TaskUpdate(BaseModel):
 class TaskControl(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["start", "pause", "resume", "resume_planning", "stop"]
+    action: Literal["start", "pause", "resume", "stop"]
 
 
-def task_service(request: Request) -> TaskManager:
+def task_service(request: Request) -> TaskService:
     return request.app.state.tasks
 
 
-Tasks = Annotated[TaskManager, Depends(task_service)]
+Tasks = Annotated[TaskService, Depends(task_service)]
 
 
 @router.post("", status_code=201, dependencies=[Depends(require_json)])
