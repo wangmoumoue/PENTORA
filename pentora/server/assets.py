@@ -21,6 +21,7 @@ from pentora.graphs.asset.scope import (
     task_scope_record,
 )
 from pentora.graphs.asset.store import AssetStore
+from pentora.tasks.repository import require_task
 
 router = APIRouter(prefix="/api", tags=["Asset Graph"])
 JSON = [Depends(require_json)]
@@ -61,6 +62,8 @@ def list_assets(
         params.append(task_id)
     where = " WHERE " + " AND ".join(conditions) if conditions else ""
     with db.connect() as conn:
+        if task_id is not None:
+            require_task(conn, task_id)
         total = conn.execute("SELECT count(*) AS total FROM assets a" + where, params).fetchone()["total"]
         if task_id is not None and (dsl or company_id is None):
             query = """
@@ -251,6 +254,7 @@ def attach_assets(task_id: ResourceID, body: AssetAttach, db: DB):
 @router.delete("/tasks/{task_id}/assets/{asset_id}")
 def unlink_asset(task_id: ResourceID, asset_id: ResourceID, db: DB):
     with db.connect() as conn:
+        require_task(conn, task_id)
         require_row(conn.execute(
             "UPDATE assets SET task_ids = array_remove(task_ids, %s) WHERE id = %s AND %s = ANY(task_ids) RETURNING id",
             (task_id, asset_id, task_id),
@@ -365,5 +369,9 @@ def save_task_scope(task_id: ResourceID, body: TaskScopeWrite, db: DB):
 
 @router.delete("/tasks/{task_id}/scope/{scope_id}", status_code=204)
 def delete_task_scope(task_id: ResourceID, scope_id: ResourceID, db: DB):
-    require_row(ScopeStore(db, company=False).delete(task_id, scope_id))
+    with db.connect() as conn:
+        require_task(conn, task_id)
+        require_row(conn.execute(
+            "DELETE FROM task_scope WHERE task_id=%s AND id=%s RETURNING id", (task_id, scope_id),
+        ).fetchone())
     return Response(status_code=204)

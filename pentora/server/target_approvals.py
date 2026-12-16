@@ -7,7 +7,7 @@ from pydantic import Field
 
 from pentora.server.api import DB, Cursor, PageSize, ResourceID, require_json
 from pentora.graphs.common import Description, RequestBody
-from pentora.tasks.service import TaskService
+from pentora.tasks.repository import require_task
 from pentora.governance.scope import review_asset_scope
 
 router = APIRouter(prefix="/api/tasks/{task_id}/assets/{asset_id}", tags=["Target Approvals"])
@@ -21,6 +21,7 @@ class TargetApproval(RequestBody):
 @router.post("/approvals", status_code=201, dependencies=[Depends(require_json)])
 def add_approval(task_id: ResourceID, asset_id: ResourceID, body: TargetApproval, db: DB):
     with db.connect() as conn:
+        require_task(conn, task_id)
         row = conn.execute(
             """
             INSERT INTO task_target_approvals (task_id, asset_id, decision, reason)
@@ -37,7 +38,7 @@ def add_approval(task_id: ResourceID, asset_id: ResourceID, body: TargetApproval
 @router.get("/approvals")
 def list_approvals(task_id: ResourceID, asset_id: ResourceID, db: DB, after_id: Cursor = 0, limit: PageSize = 50):
     with db.connect() as conn:
-        TaskService.read_task(conn, task_id)
+        require_task(conn, task_id)
         if conn.execute("SELECT 1 FROM assets WHERE id = %s", (asset_id,)).fetchone() is None:
             raise HTTPException(404, "asset not found")
         return conn.execute(
@@ -51,6 +52,7 @@ def list_approvals(task_id: ResourceID, asset_id: ResourceID, db: DB, after_id: 
 @router.get("/scope-review")
 def review_scope(task_id: ResourceID, asset_id: ResourceID, db: DB):
     with db.connect() as conn:
+        require_task(conn, task_id)
         asset = conn.execute(
             """
             SELECT a.id, a.type, a.domain, a.ip, a.c_segment, a.url FROM task_asset_links l

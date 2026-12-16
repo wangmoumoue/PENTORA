@@ -2,7 +2,7 @@
 
 from psycopg.types.json import Jsonb
 
-from ..tasks.service import TaskService
+from ..tasks.repository import require_task
 from .models import FindingEvidenceWrite, FindingRetestWrite, FindingUpdate, FindingWrite
 
 FINDING_COLUMNS = (
@@ -70,7 +70,7 @@ class FindingService:
     def create(self, task_id, body: FindingWrite):
         asset_ids = self._assets_for(task_id, body.asset_ids)
         with self.database.connect() as conn:
-            task = TaskService.read_task(conn, task_id)
+            task = require_task(conn, task_id)
             node = create_finding_node(
                 conn, task["exploration_id"],
                 name=body.name, summary=body.summary, vulnclass=body.vulnclass,
@@ -108,12 +108,12 @@ class FindingService:
 
     def _assets_for(self, task_id, asset_ids):
         with self.database.connect() as conn:
-            TaskService.read_task(conn, task_id)
+            require_task(conn, task_id)
             return self._assets(conn, asset_ids)
 
     def list(self, task_id, after_id=0, limit=50, status=None, verification_status=None):
         with self.database.connect() as conn:
-            TaskService.read_task(conn, task_id)
+            require_task(conn, task_id)
             query = "SELECT * FROM findings WHERE task_id = %s AND id > %s"
             params = [task_id, after_id]
             if status is not None:
@@ -126,12 +126,12 @@ class FindingService:
 
     def get(self, task_id, finding_id):
         with self.database.connect() as conn:
-            TaskService.read_task(conn, task_id)
+            require_task(conn, task_id)
             return self._finding(conn, task_id, finding_id)
 
     def update(self, task_id, finding_id, body: FindingUpdate):
         with self.database.connect() as conn:
-            TaskService.read_task(conn, task_id)
+            require_task(conn, task_id)
             current = self._finding(conn, task_id, finding_id)
             fields = body.model_fields_set
             update = {}
@@ -194,7 +194,7 @@ class FindingService:
 
     def bind_evidence(self, task_id, finding_id, body: FindingEvidenceWrite):
         with self.database.connect() as conn:
-            task = TaskService.read_task(conn, task_id)
+            task = require_task(conn, task_id)
             finding = self._finding(conn, task_id, finding_id)
             snapshot = conn.execute(
                 "SELECT 1 FROM task_evidence_snapshots WHERE task_id = %s AND snapshot_id = %s",
@@ -230,7 +230,7 @@ class FindingService:
 
     def list_evidence(self, task_id, finding_id, after_id=0, limit=50):
         with self.database.connect() as conn:
-            TaskService.read_task(conn, task_id)
+            require_task(conn, task_id)
             self._finding(conn, task_id, finding_id)
             return conn.execute(
                 """
@@ -244,7 +244,7 @@ class FindingService:
 
     def list_retests(self, task_id, finding_id, after_id=0, limit=50):
         with self.database.connect() as conn:
-            TaskService.read_task(conn, task_id)
+            require_task(conn, task_id)
             self._finding(conn, task_id, finding_id)
             return conn.execute(
                 "SELECT * FROM finding_retests WHERE finding_id = %s AND id > %s ORDER BY id LIMIT %s",
@@ -253,7 +253,7 @@ class FindingService:
 
     def create_retest(self, task_id, finding_id, body: FindingRetestWrite):
         with self.database.connect() as conn:
-            TaskService.read_task(conn, task_id)
+            require_task(conn, task_id)
             self._finding(conn, task_id, finding_id)
             return conn.execute(
                 """

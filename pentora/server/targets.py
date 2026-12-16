@@ -12,7 +12,7 @@ from pentora.server.api import DB, ResourceID, require_json
 from pentora.graphs.asset.models import ScopeWrite
 from pentora.graphs.asset.scope import ScopeStore
 from pentora.graphs.common import Description, RequestBody
-from pentora.tasks.service import TaskService
+from pentora.tasks.repository import require_task
 from pentora.governance.access import evaluate_targets, load_scope_rules, parse_target
 
 router = APIRouter(prefix="/api/tasks", tags=["Target Scope"])
@@ -32,7 +32,7 @@ class ScopeCheck(RequestBody):
 def import_targets(task_id: ResourceID, body: TargetImport, db: DB):
     rows = []
     with db.connect() as conn:
-        TaskService.read_task(conn, task_id)
+        require_task(conn, task_id)
         store = ScopeStore(db, company=False)
         for raw in body.targets:
             try:
@@ -68,6 +68,6 @@ def check_scope(task_id: ResourceID, body: ScopeCheck, db: DB):
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     with db.connect() as conn:
-        TaskService.read_task(conn, task_id)
+        require_task(conn, task_id)
         decisions = evaluate_targets(load_scope_rules(conn, task_id), targets)
     return {"task_id": task_id, "allowed": all(d["allowed"] for d in decisions), "targets": decisions}

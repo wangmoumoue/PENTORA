@@ -49,21 +49,6 @@ def client(database_dsn):
         yield test_client
 
 
-def create_task(client, *, name=None, environment="lab", environment_config=None):
-    response = client.post(
-        "/api/tasks",
-        json={
-            "name": name or f"task-{uuid.uuid4().hex[:8]}",
-            "goal": "exercise the PENTORA API",
-            "scope": "authorized local lab",
-            "environment": environment,
-            "environment_config": environment_config or {},
-        },
-    )
-    assert response.status_code == 201, response.text
-    return response.json()
-
-
 def create_company(client, name=None):
     response = client.post("/api/companies", json={"name": name or f"company-{uuid.uuid4().hex[:8]}"})
     assert response.status_code == 200, response.text

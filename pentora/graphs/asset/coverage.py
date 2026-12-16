@@ -2,7 +2,7 @@
 
 from urllib.parse import urlsplit
 
-from ...tasks.models import rfc3339
+from ...timestamps import rfc3339
 
 CONTEXT_TASKS = """
 context_tasks AS (

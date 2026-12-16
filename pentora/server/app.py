@@ -5,8 +5,6 @@ from contextlib import asynccontextmanager
 
 import psycopg
 from fastapi import FastAPI, Request
-from fastapi.exception_handlers import request_validation_exception_handler
-from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
@@ -19,7 +17,10 @@ from pentora.server.exploration import router as exploration_router
 from pentora.server.assets import router as asset_graph_router
 from pentora.config import Settings
 from pentora.database import Database
-from pentora.tasks.service import InvalidTransition, TaskNotFound, TaskService
+from pentora.tasks.lifecycle import Conflict, ExecutionError, InvalidConfiguration, TaskNotFound, UnauthorizedScope
+from pentora.tasks.manager import TaskManager
+from pentora.tasks.repository import TaskRepository
+from pentora.tasks.service import TaskService
 from pentora.server.evidence import router as evidence_router
 from pentora.server.findings import router as findings_router
 from pentora.server.task_categories import router as task_category_router
@@ -37,32 +38,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         await run_in_threadpool(database.initialize)
         app.state.database = database
-        app.state.tasks = TaskService(database)
+        service = TaskService(TaskRepository(database), TaskManager())
+        app.state.tasks = service
+        await run_in_threadpool(service.recover)
         logger.info("PostgreSQL ready with the PENTORA schema")
-        yield
+        try:
+            yield
+        finally:
+            await run_in_threadpool(service.close)
 
     app = FastAPI(title="PENTORA", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
-    @app.exception_handler(RequestValidationError)
-    async def invalid_request(request: Request, exc: RequestValidationError):
-        if request.method == "POST" and request.url.path == "/api/tasks":
-            for error in exc.errors():
-                if error["type"] == "json_invalid":
-                    body = exc.body
-                    position = error["loc"][-1]
-                    reason = error["ctx"]["error"]
-                    if position >= len(body.rstrip()) or reason.startswith("Unterminated string"):
-                        reason = "unexpected EOF"
-                    return JSONResponse({"error": f"bad json: {reason}"}, status_code=400)
-        return await request_validation_exception_handler(request, exc)
+    @app.exception_handler(UnauthorizedScope)
+    async def denied(request: Request, exc: UnauthorizedScope):
+        return JSONResponse({"detail": str(exc)}, status_code=403)
+
+    @app.exception_handler(InvalidConfiguration)
+    async def invalid_config(request: Request, exc: InvalidConfiguration):
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
+    @app.exception_handler(ExecutionError)
+    async def execution_failed(request: Request, exc: ExecutionError):
+        return JSONResponse({"detail": str(exc)}, status_code=503)
 
     @app.exception_handler(TaskNotFound)
     async def missing_task(request: Request, exc: TaskNotFound):
         return JSONResponse({"detail": str(exc)}, status_code=404)
 
-    @app.exception_handler(InvalidTransition)
-    async def invalid_transition(request: Request, exc: InvalidTransition):
+    @app.exception_handler(Conflict)
+    async def invalid_transition(request: Request, exc: Conflict):
         return JSONResponse({"detail": str(exc)}, status_code=409)
 
     @app.exception_handler(psycopg.OperationalError)

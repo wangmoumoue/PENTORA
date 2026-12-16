@@ -1,1 +1,1 @@
-"""任务登记与状态记录。"""
+"""Single-runtime task management."""

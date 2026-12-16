@@ -8,7 +8,7 @@ from pydantic import Field
 
 from pentora.server.api import DB, MAX_ID, Cursor, PageSize, ResourceID, require_json
 from pentora.graphs.common import Description, Label, RequestBody
-from pentora.tasks.service import TaskService
+from pentora.tasks.repository import require_task
 
 router = APIRouter(prefix="/api", tags=["Evidence"])
 JSON = [Depends(require_json)]
@@ -43,7 +43,7 @@ class EvidenceReview(RequestBody):
 def import_evidence(task_id: ResourceID, body: EvidenceWrite, db: DB):
     snapshot_id = uuid4().hex
     with db.connect() as conn:
-        TaskService.read_task(conn, task_id)
+        require_task(conn, task_id)
         row = conn.execute(
             """
             INSERT INTO traffic_evidence_snapshots (
@@ -65,7 +65,7 @@ def import_evidence(task_id: ResourceID, body: EvidenceWrite, db: DB):
 @router.get("/tasks/{task_id}/evidence")
 def list_evidence(task_id: ResourceID, db: DB, after_id: SnapshotID | None = None, limit: PageSize = 50):
     with db.connect() as conn:
-        TaskService.read_task(conn, task_id)
+        require_task(conn, task_id)
         return conn.execute(
             """
             SELECT s.id, s.source_traffic_id, s.captured_at, s.url, s.method, s.status, s.content_type,
@@ -79,6 +79,7 @@ def list_evidence(task_id: ResourceID, db: DB, after_id: SnapshotID | None = Non
 @router.get("/tasks/{task_id}/evidence/{snapshot_id}")
 def get_evidence(task_id: ResourceID, snapshot_id: SnapshotID, db: DB):
     with db.connect() as conn:
+        require_task(conn, task_id)
         row = conn.execute(
             """
             SELECT s.* FROM task_evidence_snapshots e JOIN traffic_evidence_snapshots s ON s.id = e.snapshot_id
@@ -93,6 +94,7 @@ def get_evidence(task_id: ResourceID, snapshot_id: SnapshotID, db: DB):
 @router.post("/tasks/{task_id}/evidence/{snapshot_id}/reviews", status_code=201, dependencies=JSON)
 def add_review(task_id: ResourceID, snapshot_id: SnapshotID, body: EvidenceReview, db: DB):
     with db.connect() as conn:
+        require_task(conn, task_id)
         row = conn.execute(
             """
             INSERT INTO evidence_reviews (task_id, snapshot_id, decision, reason)
@@ -109,6 +111,7 @@ def add_review(task_id: ResourceID, snapshot_id: SnapshotID, body: EvidenceRevie
 @router.get("/tasks/{task_id}/evidence/{snapshot_id}/reviews")
 def list_reviews(task_id: ResourceID, snapshot_id: SnapshotID, db: DB, after_id: Cursor = 0, limit: PageSize = 50):
     with db.connect() as conn:
+        require_task(conn, task_id)
         link = conn.execute(
             "SELECT 1 FROM task_evidence_snapshots WHERE task_id = %s AND snapshot_id = %s FOR KEY SHARE",
             (task_id, snapshot_id),
