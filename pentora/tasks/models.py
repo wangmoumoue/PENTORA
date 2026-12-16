@@ -43,13 +43,13 @@ class Task(BaseModel):
     completed_at: datetime | None
 
 
-class ScopeRule(RequestBody):
+class ScopeRule(RequestBody): #任务授权范围,分别表示根域名及其子域名，仅指定域名，仅具体ip，网段范围
     kind: Literal["root_domain", "subdomain", "ip", "cidr"]
     value: Label
     reason: Description = ""
 
 
-class Constraint(RequestBody):
+class Constraint(RequestBody):#约束条件
     kind: Literal["allow", "deny"]
     text: Annotated[Description, Field(min_length=1)]
 
@@ -67,11 +67,11 @@ class TaskCreateRequest(RequestBody):
     constraints: list[Constraint] = Field(default_factory=list, max_length=100)
 
 
-class TaskEditRequest(RequestBody):
+class TaskEditRequest(RequestBody): #修改任务名称或者描述
     name: Label | None = None
     description: Description | None = None
 
-    @model_validator(mode="after")
+    @model_validator(mode="after")#字段校验通过后，执行下面函数，校验是根据定义的字段类型等约束校验
     def check_changes(self):
         if self.name is None and self.description is None:
             raise ValueError("supply a name or description")

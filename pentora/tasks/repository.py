@@ -23,10 +23,12 @@ DB_STATUS = {S.STOPPED: "done", S.COMPLETED: "done", S.INTERRUPTED: "paused"}
 RUN_STATUS = {S.TIMEOUT: "stopped", S.COMPLETED: "done"}
 
 
+# 将查询结果转换为 Task 对象，并使用映射后的业务状态。
 def entity(row):
     return Task.model_validate({**row, "status": row["logical_status"]})
 
 
+# 确认任务存在且未被删除，返回任务编号和探索编号。
 def require_task(conn, task_id):
     """在调用方的事务中确认任务存在且未删除，并获取关联的探索编号。"""
     row = conn.execute(
@@ -38,9 +40,12 @@ def require_task(conn, task_id):
 
 
 class TaskRepository:
+    # 保存数据库连接工厂，供服务层开启事务。
     def __init__(self, database):
         self.transaction = database.connect
+        self.read_connection = database.connect
 
+    # 根据编号查询任务，修改前可对任务行加锁。
     def get(self, conn, task_id, *, lock=False):
         statement = SELECT_TASK + " AND t.id=%s" + (" FOR UPDATE OF t" if lock else "")
         row = conn.execute(statement, (task_id,)).fetchone()
@@ -48,6 +53,7 @@ class TaskRepository:
             raise TaskNotFound(f"task {task_id} not found")
         return entity(row)
 
+    # 按任务编号升序分页查询，支持按业务状态筛选。
     def list(self, conn, after_id, limit, status):
         rows = conn.execute(
             "SELECT * FROM (" + SELECT_TASK + """) q WHERE id > %s
@@ -56,12 +62,14 @@ class TaskRepository:
         )
         return [entity(row) for row in rows]
 
+    # 如果指定了模型配置，检查该配置是否存在。
     def validate_profile(self, conn, profile_id):
         if profile_id is not None and not conn.execute(
             "SELECT id FROM llm_profiles WHERE id=%s FOR KEY SHARE", (profile_id,),
         ).fetchone():
             raise InvalidConfiguration("unknown model profile")
 
+    # 在同一事务中创建探索、初始事实节点、任务、授权范围和执行约束。
     def create(self, conn, request):
         self.validate_profile(conn, request.llm_profile_id)
         if request.company_id and not conn.execute(
@@ -97,10 +105,12 @@ class TaskRepository:
             )
         return self.get(conn, task_id)
 
+    # 查询直接登记在任务上的范围条目，并整理为接口返回格式。
     def scope(self, conn, task_id):
         rows = conn.execute("SELECT * FROM task_scope WHERE task_id=%s ORDER BY id", (task_id,))
         return [task_scope_record(row) for row in rows]
 
+    # 汇总任务及关联公司已批准的域名、IP 和网段，供运行时使用。
     def approved(self, conn, task_id):
         return tuple(
             (rule["kind"], str(rule["domain"] or rule["net"]))
@@ -109,11 +119,13 @@ class TaskRepository:
             and (rule["domain"] or rule["net"])
         )
 
+    # 按探索编号查询执行约束的类型和内容。
     def constraints(self, conn, exp):
         return conn.execute(
             "SELECT kind,text FROM task_constraints WHERE exploration_id=%s ORDER BY id", (exp,),
         ).fetchall()
 
+    # 更新任务名称或描述，保留未指定的字段并返回最新记录。
     def edit(self, conn, task, data):
         conn.execute(
             "UPDATE tasks SET name=coalesce(%s,name),description=coalesce(%s,description) WHERE id=%s",
@@ -121,12 +133,20 @@ class TaskRepository:
         )
         return self.get(conn, task.id)
 
-    def new_run(self, conn, task):
+    # 只预取序列号，执行器确认后再与任务状态一起写入批次。
+    def reserve_run(self, conn):
         return conn.execute(
-            "INSERT INTO agent_runs(task_id,state,max_workers) VALUES (%s,'running',1) RETURNING id",
-            (task.id,),
+            "SELECT nextval(pg_get_serial_sequence('agent_runs','id')) AS id"
         ).fetchone()["id"]
 
+    def new_run(self, conn, task):
+        conn.execute(
+            """INSERT INTO agent_runs(id,task_id,state,max_workers)
+               OVERRIDING SYSTEM VALUE VALUES (%s,%s,'running',1)""",
+            (task.run_id, task.id),
+        )
+
+    # 仅在原状态仍匹配时更新任务状态、时间和结束原因。
     def save(self, conn, task, previous):
         result = conn.execute(
             """UPDATE tasks SET status=%s,paused=%s,paused_at=%s,deadline_at=%s,
@@ -138,6 +158,7 @@ class TaskRepository:
         if not result.rowcount:
             raise Conflict("task state changed")
 
+    # 更新当前未结束的运行批次，防止覆盖已经保存的最终结果。
     def update_run(self, conn, task):
         result = conn.execute(
             """UPDATE agent_runs SET state=%s,finished_at=%s,error=%s,cancel_reason=%s
@@ -150,9 +171,11 @@ class TaskRepository:
         if not result.rowcount:
             raise Conflict("run already finished")
 
+    # 写入删除时间，保留任务及关联数据。
     def delete(self, conn, task):
         conn.execute("UPDATE tasks SET deleted_at=now() WHERE id=%s", (task.id,))
 
+    # 将遗留的未结束批次标记为中断，并锁定需要校正状态的任务。
     def unfinished(self, conn):
         conn.execute(
             """UPDATE agent_runs SET state='interrupted', finished_at=now(),cancel_reason='runtime lost'
@@ -162,15 +185,19 @@ class TaskRepository:
             SELECT_TASK + " AND t.status IN ('running','paused') FOR UPDATE OF t"
         ) if row["logical_status"] != S.INTERRUPTED]
 
-    def audit(self, conn, task, action, previous=None, error=""):
+    # 记录任务操作、状态变化、运行批次和失败原因。
+    def audit(self, conn, task, action, previous=None, error="", *, requested=""):
         metadata = {"task_id": task.id, "run_id": task.run_id, "action": action,
                     "previous_status": previous, "status": task.status, "reason": error or task.end_reason}
+        if requested:
+            metadata["requested_reason"] = requested
         conn.execute(
             """INSERT INTO activity(exploration_id,kind,summary,metadata,is_error)
                VALUES (%s,'task_lifecycle',%s,%s,%s)""",
             (task.exploration_id, f"{action}: {task.status}", Jsonb(metadata), bool(error)),
         )
 
+    # 按活动编号分页查询任务的生命周期记录。
     def history(self, conn, task, after_id, limit):
         return conn.execute(
             """SELECT id,metadata,is_error,created_at FROM activity
@@ -178,12 +205,14 @@ class TaskRepository:
             (task.exploration_id, after_id, limit),
         ).fetchall()
 
+    # 将指定任务尚未结束的运行批次标记为中断，记录结束时间和原因。
     def interrupt_runs(self, conn, task_id):
         conn.execute(
             """UPDATE agent_runs SET state='interrupted',finished_at=now(),cancel_reason='shutdown'
                WHERE task_id=%s AND finished_at IS NULL""", (task_id,),
         )
 
+    # 按类型或状态统计任务关联的资产、发现项和工作节点数量。
     def dashboard(self, conn, task):
         assets = {r["type"]: r["n"] for r in conn.execute(
             """SELECT a.type,count(*) n FROM task_asset_links l JOIN assets a ON a.id=l.asset_id
@@ -198,6 +227,7 @@ class TaskRepository:
         )}
         return {"task": task, "asset_counts": assets, "finding_counts": findings, "intent_counts": intents}
 
+    # 按活动编号升序分页查询任务所属探索的全部类型活动。
     def timeline(self, conn, task, after_id, limit):
         return conn.execute(
             """SELECT id,created_at,kind,summary,detail,metadata FROM activity

@@ -20,6 +20,7 @@ class RunControl(Protocol):
     def start(self) -> Thread: ...
     def pause(self) -> None: ...
     def resume(self) -> None: ...
+    def sync_budget(self, budget: float | None) -> None: ...
     def stop(self) -> None: ...
     def status(self) -> S: ...
     def close(self) -> None: ...
@@ -33,16 +34,36 @@ class MockExecutor:
         self.budget = config.budget
         self.since = None
         self.state = S.CREATED
-        self.thread = Thread(target=self._run, daemon=True, name="pentora-mock")
+        self.thread = Thread(target=self._guard, daemon=True, name="pentora-mock")
 
     def start(self):
         with self.condition:
             self.thread.start()
-            self.condition.wait_for(lambda: self.state != S.CREATED)
+            if not self.condition.wait_for(lambda: self.state != S.CREATED, timeout=0.4):
+                self.state = S.FAILED
+                raise TimeoutError
         return self.thread
+
+    # 避免工作线程的异常原文进入标准错误输出。
+    def _guard(self):
+        try:
+            self._run()
+        except BaseException:
+            with self.condition:
+                self.state = S.FAILED
+                self.condition.notify_all()
+
+    # 以已提交的截止时间为准，修正补偿或事务耗时造成的偏差。
+    def sync_budget(self, budget):
+        with self.condition:
+            self.budget = budget
+            self.since = monotonic()
+            self.condition.notify_all()
 
     def _run(self):
         with self.condition:
+            if self.state != S.CREATED:
+                return
             self.state = S.RUNNING
             self.since = monotonic()
             self.condition.notify_all()
@@ -82,7 +103,9 @@ class MockExecutor:
     def stop(self):
         self.finish(S.STOPPED)
         if self.thread.ident is not None:
-            self.thread.join()
+            self.thread.join(timeout=0.4)
+            if self.thread.is_alive():
+                raise TimeoutError
 
     def status(self):
         with self.condition:
@@ -101,6 +124,11 @@ class TaskRuntime:
     control: RunControl
     handle: Thread | None = None
     closed: bool = False
+    observer: Thread | None = None
+    operation: Thread | None = None
+    intent: tuple[str, str] | None = None
+    last_error: str = ""
+    retries: int = 0
 
     @classmethod
     def simulated(cls, task_id, exploration_id, run_id, config):
