@@ -1,4 +1,4 @@
-"""Persistent task data and the public request contract."""
+"""任务持久化数据模型及对外接口的请求格式。"""
 
 from datetime import datetime
 from enum import StrEnum

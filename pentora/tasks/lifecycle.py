@@ -1,4 +1,4 @@
-"""State transitions shared by manual commands and execution feedback."""
+"""手动操作和执行反馈共用的任务状态转换规则。"""
 
 from datetime import datetime, timedelta, timezone
 

@@ -70,7 +70,7 @@ def test_scope_and_input_validation(client):
 
 
 def test_concurrent_start_requests_allow_only_one_active_task(client):
-    """Concurrent HTTP requests compete for a single slot. No task is queued."""
+    """多个请求同时启动任务时，只有一个请求能获得运行名额，其余请求直接拒绝。"""
     a, b = create(client), create(client)
     with ThreadPoolExecutor(4) as pool:
         results = list(pool.map(lambda url: client.post(url + "/start"), [a, b, a, b]))

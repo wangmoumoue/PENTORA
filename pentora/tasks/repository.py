@@ -1,4 +1,4 @@
-"""PostgreSQL task records. The service owns each transaction boundary."""
+"""读写 PostgreSQL 中的任务记录，由服务层控制事务的提交和回滚。"""
 
 from psycopg.types.json import Jsonb
 
@@ -7,8 +7,8 @@ from ..graphs.asset.scope import add_operator_task_scope, task_scope_record
 from .lifecycle import Conflict, InvalidConfiguration, TaskNotFound
 from .models import Task, TaskStatus as S
 
-# Keep the existing CHECK constraints. The latest run distinguishes a manual
-# stop from a completed task, even if the operator chose an arbitrary reason.
+# 沿用现有数据库约束，通过最近一次运行的状态区分手动终止和正常完成。
+# 终止原因由操作人员填写，不能用于判断任务如何结束。
 SELECT_TASK = """
     SELECT t.*, r.id AS run_id,
         CASE WHEN t.status='done' AND r.state IN ('stopped','interrupted') THEN 'stopped'
@@ -28,7 +28,7 @@ def entity(row):
 
 
 def require_task(conn, task_id):
-    """Check ownership context on the caller's existing transaction."""
+    """在调用方的事务中确认任务存在且未删除，并获取关联的探索编号。"""
     row = conn.execute(
         "SELECT id, exploration_id FROM tasks WHERE id=%s AND deleted_at IS NULL", (task_id,),
     ).fetchone()

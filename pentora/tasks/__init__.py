@@ -1,1 +1,1 @@
-"""Single-runtime task management."""
+"""单进程任务管理，同一时间只允许一个活跃运行时。"""

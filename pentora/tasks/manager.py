@@ -1,4 +1,4 @@
-"""Single process ownership of the one runtime slot."""
+"""管理当前进程中唯一的任务运行名额。"""
 
 from threading import RLock, Thread
 
@@ -27,7 +27,7 @@ class TaskManager:
             return rt
 
     def observe(self, rt, callback):
-        # Never run a callback on the worker that stop() needs to join.
+        # 停止任务时需要等待工作线程退出，因此由独立线程执行回调，避免死锁。
         def wait():
             rt.handle.join()
             callback(rt.task_id, rt.run_id, rt.control.status())
@@ -35,7 +35,7 @@ class TaskManager:
         Thread(target=wait, name=f"pentora-result-{rt.run_id}", daemon=True).start()
 
     def stop(self, rt):
-        """Confirm shutdown before the service records a stop or deletion."""
+        """先确认执行器已停止，再由服务层记录终止或删除操作。"""
         with self.lock:
             if self.active_runtime is not rt:
                 raise Conflict("runtime changed")

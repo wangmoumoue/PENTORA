@@ -1,4 +1,4 @@
-"""In-memory execution contract and a local, side-effect-free simulator."""
+"""任务运行时、执行控制接口和本地模拟执行器。"""
 
 from dataclasses import dataclass
 from threading import Condition, Thread
@@ -26,7 +26,7 @@ class RunControl(Protocol):
 
 
 class MockExecutor:
-    """Only wait for a result or budget expiry. No target I/O."""
+    """等待模拟结果、停止信号或运行时间耗尽，期间不访问目标。"""
 
     def __init__(self, config: RuntimeConfig):
         self.condition = Condition()

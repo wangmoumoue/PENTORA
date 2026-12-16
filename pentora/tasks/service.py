@@ -1,4 +1,4 @@
-"""Task use cases. Serialize commands and feedback, including transaction commits."""
+"""统一处理任务操作和执行反馈，按顺序执行并提交事务。"""
 
 from contextlib import contextmanager
 import logging
@@ -73,7 +73,7 @@ class TaskService:
                     if rt:
                         self.manager.release(rt)
             except (Conflict, UnauthorizedScope, InvalidConfiguration, ExecutionError) as exc:
-                # A rejected operation must survive the rollback of its transaction.
+                # 原事务回滚后，用独立事务记录操作被拒绝的原因。
                 with self.repo.transaction() as conn:
                     self.repo.audit(conn, self.repo.get(conn, task_id), action, error=str(exc))
                 raise
@@ -145,7 +145,7 @@ class TaskService:
 
     def control(self, task_id, action, reason=""):
         result = self._control(task_id, action, reason)
-        # The failed run and audit entry must commit before returning an error.
+        # 先提交失败批次和审计记录，再向调用方返回错误。
         if action in {"start", "resume"} and result.status == S.FAILED:
             raise ExecutionError(result.end_reason)
         return result
@@ -180,7 +180,7 @@ class TaskService:
                         raise ExecutionError(f"{action} not confirmed")
                     return self._save(conn, task, action, expected)
             except Exception:
-                # Compensate a failed commit after the executor changed state.
+                # 若执行器已改变状态而事务提交失败，尝试恢复原状态或释放新建的运行时。
                 rt = self.manager.get(task_id)
                 if rt and rt is not before:
                     self.manager.release(rt)
