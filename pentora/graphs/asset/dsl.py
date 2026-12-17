@@ -73,6 +73,7 @@ class Compiler:
         self.tokens = iter(tokenize(text))
         self.current = next(self.tokens)
         self.params = []
+        self.task_ids = set()
 
     def consume(self):
         token = self.current
@@ -145,14 +146,17 @@ class Compiler:
 
     def numeric(self, field, operator, value):
         if not INTEGER.fullmatch(value):
-            raise ValueError(f"{field} requires an integer value: {value}")
+            raise ValueError("integer value required")
         number = int(value)
         if not -MAX_ID - 1 <= number <= MAX_ID:
-            raise ValueError(f"{field} requires an integer value: {value}")
+            raise ValueError("integer value required")
         if field in ID_FIELDS and operator not in ("=", "==", "!="):
             raise ValueError(f"field {field} does not support operator {operator}")
         placeholder = self.bind(number)
         if field == "task_id":
+            if number <= 0:
+                raise ValueError("invalid task id")
+            self.task_ids.add(number)
             clause = f"{placeholder} = ANY(a.task_ids)"
             return f"NOT ({clause})" if operator == "!=" else clause
         column = NUMERIC_FIELDS.get(field, field)
@@ -160,7 +164,7 @@ class Compiler:
         return f"a.{column} {comparison} {placeholder}"
 
 
-def compile_asset_dsl(text):
+def compile_asset_dsl(text, *, task_ids=None):
     if not text.strip():
         return "TRUE", []
     if len(text.encode("utf-8")) > MAX_LENGTH:
@@ -171,4 +175,6 @@ def compile_asset_dsl(text):
     clause = compiler.expression()
     if compiler.current.kind != "end":
         raise ValueError(f"DSL syntax error: unexpected content '{compiler.current.kind}'")
+    if task_ids is not None:
+        task_ids.update(compiler.task_ids)
     return clause, compiler.params

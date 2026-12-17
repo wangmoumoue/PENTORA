@@ -8,7 +8,7 @@ from pydantic import Field
 
 from pentora.server.api import DB, MAX_ID, Cursor, PageSize, ResourceID, require_json
 from pentora.graphs.common import Description, Label, RequestBody
-from pentora.tasks.repository import require_task
+from pentora.tasks.access import require_task
 
 router = APIRouter(prefix="/api", tags=["Evidence"])
 JSON = [Depends(require_json)]

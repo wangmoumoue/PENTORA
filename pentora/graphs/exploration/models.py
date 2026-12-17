@@ -5,14 +5,14 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from ..common import Description, Label, PositiveID, RequestBody
+from ..common import Description, Label, PositiveID, RequestBody, validate_json
 
 STATES_BY_KIND = {
     "begin": {"open"},
     "goal": {"open", "met", "abandoned"},
     "intent": {"open", "running", "paused", "done", "blocked", "exhausted", "stopped", "deleted"},
     "fact": {"confirmed", "dismissed", "origin"},
-    "finding": {"confirmed", "dismissed"},
+    "finding": {"candidate", "confirmed", "dismissed"},
     "hint": {"active", "consumed"},
     "digest": {"active", "superseded"},
 }
@@ -20,7 +20,7 @@ EdgeKind = Literal["derived_from", "proves", "covers", "spawns", "yields"]
 NodeState = Literal[
     "open", "met", "abandoned", "running", "paused", "done", "blocked", "exhausted",
     "stopped", "deleted", "confirmed", "dismissed", "origin", "active", "consumed",
-    "superseded",
+    "candidate", "superseded",
 ]
 
 
@@ -106,10 +106,12 @@ class NodeWrite(RequestBody):
     payload: dict = Field(default_factory=dict)
     priority: Annotated[int, Field(ge=-(2**31), le=2**31 - 1)] = 0
     origin: Label | None = None
+    blocked_reason: Label | None = None
     anchor_asset_ids: Annotated[list[PositiveID], Field(max_length=100)] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_state(self):
+        validate_json(self.payload)
         if self.state not in STATES_BY_KIND[self.kind]:
             raise ValueError("state is incompatible with node kind")
         return self
@@ -118,10 +120,12 @@ class NodeWrite(RequestBody):
 class NodePatch(RequestBody):
     state: NodeState | None = None
     payload: dict | None = None
+    blocked_reason: Label | None = None
     anchor_asset_ids: Annotated[list[PositiveID], Field(max_length=100)] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def reject_explicit_null(self):
+        validate_json(self.payload)
         for field in ("state", "payload"):
             if field in self.model_fields_set and getattr(self, field) is None:
                 raise ValueError(f"{field} cannot be null")

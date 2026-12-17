@@ -50,7 +50,15 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, default=str)
 
 
+def omit_query(record):
+    # Uvicorn 的访问日志第三个参数是含查询字符串的请求路径。
+    if isinstance(record.args, tuple) and len(record.args) == 5 and isinstance(record.args[2], str):
+        record.args = (*record.args[:2], record.args[2].partition("?")[0], *record.args[3:])
+    return True
+
+
 def configure_logging(level, log_format):
+    logging.getLogger("uvicorn.access").addFilter(omit_query)
     if log_format not in LOG_FORMATS:
         raise ValueError("log_format must be text or json")
     handler = logging.StreamHandler()

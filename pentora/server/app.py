@@ -6,6 +6,8 @@ from contextlib import asynccontextmanager
 import psycopg
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
 
@@ -15,6 +17,8 @@ from pentora.server.goals import router as goal_router
 from pentora.server.exploration_read import router as exploration_read_router
 from pentora.server.exploration import router as exploration_router
 from pentora.server.assets import router as asset_graph_router
+from pentora.graphs.exploration.service import ExplorationService
+from pentora.findings.service import FindingService
 from pentora.config import Settings
 from pentora.database import Database
 from pentora.tasks.lifecycle import Conflict, ExecutionError, InvalidConfiguration, TaskNotFound, UnauthorizedScope
@@ -38,7 +42,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         await run_in_threadpool(database.initialize)
         app.state.database = database
-        service = TaskService(TaskRepository(database), TaskManager())
+        graph = ExplorationService(database)
+        app.state.exploration = graph
+        app.state.findings = FindingService(database, graph)
+        service = TaskService(TaskRepository(database, graph), TaskManager())
         app.state.tasks = service
         await run_in_threadpool(service.recover)
         logger.info("PostgreSQL ready with the PENTORA schema")
@@ -49,6 +56,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="PENTORA", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_input(request: Request, exc: RequestValidationError):
+        # 不向客户端回显原始请求内容或校验上下文。
+        module = getattr(request.scope.get("endpoint"), "__module__", "")
+        if module in {"pentora.server.assets", "pentora.server.target_approvals",
+                      "pentora.server.targets", "pentora.server.exploration",
+                      "pentora.server.exploration_read", "pentora.server.goals", "pentora.server.findings", "pentora.server.tasks"}:
+            return JSONResponse({"detail": "invalid request"}, status_code=422)
+        return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(UnauthorizedScope)
     async def denied(request: Request, exc: UnauthorizedScope):

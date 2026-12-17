@@ -44,13 +44,16 @@ def test_native_node_states_payload_edges_and_anchors(client, artex_task, databa
     ids = {}
     for kind, state in (
         ("begin", "open"), ("goal", "open"), ("intent", "open"), ("fact", "confirmed"),
-        ("finding", "confirmed"), ("hint", "active"), ("digest", "active"),
+        ("hint", "active"), ("digest", "active"),
     ):
         payload = {"summary": f"manual {kind}", "metadata": {"revision": 1}}
         result = client.post(f"{url}/nodes", json={"kind": kind, "state": state, "payload": payload})
         assert result.status_code == 201, result.text
         assert result.json()["payload"] == payload
         ids[kind] = result.json()["id"]
+
+    # 发现项通过专用接口写入，通用节点接口不能伪造确认结果。
+    assert client.post(f"{url}/nodes", json={"kind": "finding", "state": "confirmed"}).status_code == 422
 
     patch = client.patch(f"{url}/nodes/{ids['fact']}", json={
         "state": "dismissed", "payload": {"summary": "Updated"}, "anchor_asset_ids": [asset_id, asset_id],
@@ -81,6 +84,8 @@ def test_native_node_states_payload_edges_and_anchors(client, artex_task, databa
     assert client.get(f"{url}/nodes/{ids['fact']}/anchors").json() == [
         {"node_id": ids["fact"], "asset_id": asset_id},
     ]
+    assert client.delete(f"{url}/nodes/{ids['fact']}").status_code == 409
+    assert client.delete(f"{url}/nodes/{ids['fact']}/anchors/{asset_id}").status_code == 204
     assert client.delete(f"{url}/nodes/{ids['fact']}").status_code == 204
     graph = client.get(f"{url}/graph").json()
     assert graph["anchors"] == []
@@ -89,7 +94,7 @@ def test_native_node_states_payload_edges_and_anchors(client, artex_task, databa
     assert client.post(f"{url}/intents/{ids['intent']}/claim", json={"owner": "manual"}).status_code == 404
 
 
-def test_reverse_anchor_query_matches_direct_sources_and_cascades(client, artex_task, database_dsn):
+def test_reverse_anchor_query_preserves_history_on_asset_delete(client, artex_task, database_dsn):
     current = artex_task
     source = client.post("/api/tasks", json={"goal": "Direct history fixture"}).json()
     indirect = client.post("/api/tasks", json={"goal": "Indirect history fixture"}).json()
@@ -136,8 +141,11 @@ def test_reverse_anchor_query_matches_direct_sources_and_cascades(client, artex_
     assert [entry["id"] for entry in refs["findings"]] == [nodes[3]]
     forward = f"/api/tasks/{current['id']}/exploration/nodes/{nodes[0]}/anchors"
     assert client.get(forward).json() == [{"node_id": nodes[0], "asset_id": asset_id}]
+    assert client.delete(forward.rsplit("/anchors", 1)[0]).status_code == 409
+    assert client.delete(f"{forward}/{asset_id}").status_code == 204
     assert client.delete(forward.rsplit("/anchors", 1)[0]).status_code == 204
     assert client.get(path, params={"asset_id": asset_id}).json()["facts"] == []
-    assert client.request("DELETE", "/api/assets", json={"ids": [asset_id]}).json() == {"deleted": 1}
-    assert client.get(path, params={"asset_id": asset_id}).json() == empty
+    before = client.get(path, params={"asset_id": asset_id}).json()
+    assert client.request("DELETE", "/api/assets", json={"ids": [asset_id]}).status_code == 409
+    assert client.get(path, params={"asset_id": asset_id}).json() == before
     assert client.get(f"/api/tasks/{source['id']}/exploration/nodes/{nodes[1]}").status_code == 200

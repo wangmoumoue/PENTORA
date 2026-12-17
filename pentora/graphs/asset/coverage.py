@@ -3,6 +3,7 @@
 from urllib.parse import urlsplit
 
 from ...timestamps import rfc3339
+from .models import public_label
 
 CONTEXT_TASKS = """
 context_tasks AS (
@@ -81,6 +82,7 @@ def task_coverage(conn, task_id):
     tested = sum(row["tested"] for row in rows)
     return {
         "enabled": True,
+        "metric": "fact_anchor_ratio",
         "scope_rows": scope_rows,
         "denominator": denominator,
         "tested": tested,
@@ -122,8 +124,12 @@ def coverage_ledger(conn, task):
         if gap:
             item = {"kind": gap, "risk_area": entry["risk_area"]}
             if entry["surface"]:
-                item["surface"] = entry["surface"]
+                item["surface"] = public_label(entry["surface"])
             gaps.append(item)
+        # 摘要只报告证据和原因是否齐备，正文不进入普通响应。
+        entry.pop("evidence")
+        entry.pop("reason")
+        entry["surface"] = public_label(entry["surface"])
         for field in ("worker", "intent_id"):
             if not entry[field]:
                 del entry[field]
@@ -151,26 +157,13 @@ def normalize_risk_area(value):
 
 
 def coverage_completeness(task):
-    status = task["status"]
-    if task["end_reason"] == "budget":
-        state = "budget"
-    elif status == "timeout" or (status == "done" and task["past_deadline"]):
-        state = "timeout"
-    elif status == "failed":
-        state = "aborted"
-    elif task["paused"] or status == "paused":
-        state = "paused"
-    elif status == "done":
-        state = "complete"
-    else:
-        state = "in_progress"
-    caveat = (
-        "Run ended normally. Classes listed as unexamined were not tested and are not clean."
-        if state == "complete"
-        else f"Incomplete scan ({state}): the absence of a finding does not mean the target is clean; "
-             "unexamined classes and open gaps were not covered."
-    )
-    return {"complete": state == "complete", "state": state, "caveat": caveat}
+    # 复用任务模块按最近批次解析出的状态，终止原因是自由文本。
+    status = task["logical_status"]
+    state = {"completed": "complete", "created": "in_progress", "running": "in_progress"}.get(status, status)
+    return {
+        "complete": status == "completed", "state": state,
+        "caveat": "Execution status only. Fact anchors do not establish security test completion.",
+    }
 
 
 def _host_port(node):
@@ -206,7 +199,7 @@ def coverage_graph(conn, task_id):
                COALESCE(a.domain, '') AS domain, COALESCE(a.root_domain, '') AS root_domain,
                COALESCE(a.ip, '') AS ip, COALESCE(a.url, '') AS url, COALESCE(a.port, 0) AS port,
                COALESCE(a.service_type, '') AS service_type, COALESCE(a.app_name, '') AS app_name,
-               COALESCE(a.page_title, '') AS page_title, COALESCE(a.status_code, 0) AS status_code,
+               COALESCE(a.status_code, 0) AS status_code,
                (a.id IN (SELECT asset_id FROM tested)) AS tested
         FROM assets a JOIN target t ON t.id = a.id
         ORDER BY a.id
@@ -234,9 +227,9 @@ def coverage_graph(conn, task_id):
         }
         for key, value in (
             ("company_id", row["company_id"]), ("domain", row["domain"]),
-            ("root_domain", row["root_domain"]), ("ip", row["ip"]), ("url", row["url"]),
+            ("root_domain", row["root_domain"]), ("ip", row["ip"]), ("url", public_label(row["url"])),
             ("port", row["port"]), ("service_type", row["service_type"]),
-            ("app_name", row["app_name"]), ("page_title", row["page_title"]),
+            ("app_name", public_label(row["app_name"])),
             ("status_code", row["status_code"]),
         ):
             if value:
@@ -335,4 +328,4 @@ def coverage_graph(conn, task_id):
                 root_by_domain.get(node.get("root_domain", "")),
             ))
 
-    return {"nodes": nodes, "edges": edges}
+    return {"nodes": nodes, "edges": edges, "metric": "fact_anchor_ratio"}

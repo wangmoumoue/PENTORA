@@ -1,14 +1,16 @@
 """Persist and match ARTEX company/task scope declarations."""
 
-from ipaddress import ip_address, ip_network
-from urllib.parse import urlsplit
+from ipaddress import ip_address
 
 import publicsuffix2
 from psycopg import sql
 
 from ...database import Database
+from ..common import MAX_ID
+from ...tasks.lifecycle import InvalidConfiguration
+from ...tasks.access import require_task
 from .models import (
-    ScopeWrite, host_network, normalize_domain, normalize_icp, normalize_keyword,
+    ScopeWrite, host_network, normalize_domain, normalize_icp, normalize_keyword, normalize_network, normalize_ip,
 )
 
 MANUAL_TASK_SCOPE_REASON = "manually added on the test assets page"
@@ -18,82 +20,40 @@ class CompanyScopeValidationError(ValueError):
     """A reset was rejected because one or more submitted rules are invalid."""
 
 
-def strip_host_port(value: str) -> str:
-    """Drop a trailing :port from a host, IP, or [IPv6]:port value."""
-    value = value.strip()
-    if value.startswith("["):
-        end = value.find("]")
-        if end > 0:
-            return value[1:end]
-        return value
-    if value.count(":") == 1:
-        host, _, port = value.rpartition(":")
-        if port.isdigit():
-            return host.strip()
-    return value
-
-
-def _host_from_value(value: str) -> str:
-    if value.startswith("*."):
-        value = value[2:]
-    if "://" in value:
-        host = urlsplit(value).hostname
-        if not host:
-            raise ValueError("scope value has no hostname")
-        return normalize_domain(host)
-    return normalize_domain(strip_host_port(value))
+def _scope_domain(value: str) -> str:
+    # 授权只接受明确的域名，拒绝把通配符、网址、端口和公共后缀折算成更大范围。
+    domain = normalize_domain(value)
+    if ("." not in domain or all(part.isdigit() for part in domain.split("."))
+            or publicsuffix2.get_tld(domain, strict=True) == domain):
+        raise ValueError("invalid domain scope")
+    return domain
 
 
 def registrable_domain(value: str) -> str:
-    domain = _host_from_value(value)
-    try:
-        root = publicsuffix2.get_sld(domain, strict=True)
-    except Exception:
-        root = None
-    return normalize_domain(root) if root else domain
+    domain = _scope_domain(value)
+    return publicsuffix2.get_sld(domain, strict=True) or domain
 
 
-def _parse_network(value: str) -> tuple[str, str] | None:
-    text = value.strip()
-    if "/" in text:
-        try:
-            network = ip_network(text, strict=False)
-        except ValueError:
-            return None
-        return "cidr", str(network)
-    try:
-        address = ip_address(strip_host_port(text))
-    except ValueError:
-        return None
-    return "ip", host_network(str(address))
-
-
-def _looks_like_ipv4(value: str) -> bool:
-    parts = value.split(".")
-    return len(parts) == 4 and all(part.isdigit() for part in parts)
-
-
-def _is_ip_literal(value: str) -> bool:
-    try:
-        ip_address(strip_host_port(value))
-    except ValueError:
-        return False
-    return True
+def _network_rule(kind, raw):
+    if kind == "ip":
+        return {"kind": kind, "net": host_network(normalize_ip(raw))}
+    return {"kind": kind, "net": normalize_network(raw)}
 
 
 def _classify_company_scope(raw: str) -> dict:
-    parsed = _parse_network(raw)
-    if parsed is not None:
-        return {"kind": parsed[0], "net": parsed[1], "raw": raw}
-    if "://" in raw:
-        host = urlsplit(raw).hostname or ""
-        if _is_ip_literal(host):
-            return {"kind": "ip", "net": host_network(host), "raw": raw}
-        return {"kind": "domain", "domain": _host_from_value(raw), "raw": raw}
+    if "/" in raw:
+        return {**_network_rule("cidr", raw), "raw": raw}
+    try:
+        ip_address(raw)
+    except ValueError:
+        pass
+    else:
+        return {**_network_rule("ip", raw), "raw": raw}
     if "." in raw and not any(char.isspace() for char in raw):
-        if _looks_like_ipv4(raw):
-            raise ValueError(f"invalid IP address: {raw}")
-        return {"kind": "domain", "domain": _host_from_value(raw), "raw": raw}
+        domain = _scope_domain(raw)
+        if registrable_domain(domain) != domain:
+            raise ValueError("specify domain explicitly to include descendants")
+        return {"kind": "domain", "domain": domain, "raw": raw}
     lower = raw.casefold()
     if not any(dot in raw for dot in (".", "．", "。")) and ("icp" in lower or "filing" in lower):
         return {"kind": "icp", "value": normalize_icp(raw), "raw": raw}
@@ -109,15 +69,9 @@ def parse_company_scope_entry(kind: str, value: str) -> dict:
     if not kind:
         return _classify_company_scope(raw)
     if kind == "domain":
-        host = urlsplit(raw).hostname if "://" in raw else raw
-        if host and _is_ip_literal(host):
-            raise ValueError(f"{raw} is not a valid domain scope")
-        return {"kind": "domain", "domain": _host_from_value(raw), "raw": raw}
+        return {"kind": "domain", "domain": _scope_domain(raw), "raw": raw}
     if kind in ("ip", "cidr"):
-        parsed = _parse_network(raw)
-        if parsed is None:
-            raise ValueError(f"invalid IP/CIDR: {raw}")
-        return {"kind": parsed[0], "net": parsed[1], "raw": raw}
+        return {**_network_rule(kind, raw), "raw": raw}
     if kind == "icp":
         return {"kind": "icp", "value": normalize_icp(raw), "raw": raw}
     if kind == "keyword":
@@ -128,6 +82,8 @@ def parse_company_scope_entry(kind: str, value: str) -> dict:
 def _resolve_company(conn, value: str):
     text = value.strip()
     if text.isdigit():
+        if not 0 < int(text) <= MAX_ID:
+            return None
         row = conn.execute("SELECT id FROM companies WHERE id = %s", (int(text),)).fetchone()
         if row is not None:
             return row["id"]
@@ -152,15 +108,13 @@ def parse_task_scope_value(conn, kind: str, value: str) -> dict:
         if company_id is None:
             raise ValueError(f"company does not exist: {raw}")
         return {"kind": "company", "company_id": company_id}
-    if kind == "root_domain":
-        return {"kind": "root_domain", "domain": registrable_domain(raw)}
-    if kind == "subdomain":
-        return {"kind": "subdomain", "domain": _host_from_value(raw)}
+    if kind in ("root_domain", "subdomain"):
+        domain = _scope_domain(raw)
+        if kind == "root_domain" and registrable_domain(domain) != domain:
+            raise ValueError("use subdomain for an exact host")
+        return {"kind": kind, "domain": domain}
     if kind in ("ip", "cidr"):
-        parsed = _parse_network(raw)
-        if parsed is None:
-            raise ValueError(f"invalid IP/CIDR: {raw}")
-        return {"kind": parsed[0], "net": parsed[1]}
+        return _network_rule(kind, raw)
     if kind == "icp":
         return {"kind": "icp", "value": normalize_icp(raw)}
     if kind == "keyword":
@@ -175,6 +129,7 @@ def add_manual_task_scope(conn, task_id, *, kind, domain=None, net=None, value=N
     Used by batch asset registration. Operator endpoints must use
     :func:`add_operator_task_scope` so the rule is marked approved.
     """
+    require_task(conn, task_id, writable=True)
     row = conn.execute(
         """
         INSERT INTO task_scope (task_id, kind, domain, net, value, reason, source)
@@ -223,7 +178,11 @@ def snapshot_company_egress(conn, task_id: int, company_id: int) -> None:
 
 def add_operator_task_scope(conn, task_id: int, kind: str, value: str, reason: str = "") -> dict:
     """Add or promote one operator-approved task scope rule."""
-    rule = parse_task_scope_value(conn, kind, value)
+    require_task(conn, task_id, writable=True)
+    try:
+        rule = parse_task_scope_value(conn, kind, value)
+    except ValueError:
+        raise InvalidConfiguration("invalid task scope") from None
     row = conn.execute(
         TASK_SCOPE_UPSERT,
         (
@@ -348,8 +307,8 @@ def add_company_scope(conn, company_id: int, inputs, reason: str = "", reset: bo
     for kind, value in inputs:
         try:
             rules.append(parse_company_scope_entry(kind, value))
-        except ValueError as exc:
-            errors.append(f"{value}: {exc}")
+        except ValueError:
+            errors.append("invalid company scope entry")
     if reset and errors:
         raise CompanyScopeValidationError(
             f"company scope contains {len(errors)} invalid rules; the existing scope was not overwritten"
@@ -419,6 +378,7 @@ class ScopeStore:
             if rule["kind"] != "keyword":
                 recompute_company_attribution(conn)
             return self._select_company_rule(conn, owner_id, rule)
+        require_task(conn, owner_id, writable=True)
         kind = "root_domain" if body.kind == "domain" else body.kind
         rule = parse_task_scope_value(conn, kind, body.value)
         row = conn.execute(
@@ -461,8 +421,13 @@ class ScopeStore:
 
     def delete(self, owner_id, scope_id):
         with self.db.connect() as conn:
-            return conn.execute(
+            if not self.company:
+                require_task(conn, owner_id, writable=True)
+            row = conn.execute(
                 sql.SQL("DELETE FROM {} WHERE {} = %s AND id = %s RETURNING id").format(
                     self.table, self.owner_column,
                 ), (owner_id, scope_id),
             ).fetchone()
+            if self.company and row:
+                recompute_company_attribution(conn)
+            return row

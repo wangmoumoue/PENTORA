@@ -5,9 +5,11 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import Field
 
+from pentora.tasks.access import require_task
+from pentora.graphs.asset.models import public_label
 from pentora.server.api import DB, Cursor, PageSize, ResourceID, require_json
 from pentora.graphs.common import Description, RequestBody
-from pentora.tasks.repository import require_task
+from pentora.governance.access import load_scope_rules
 from pentora.governance.scope import review_asset_scope
 
 router = APIRouter(prefix="/api/tasks/{task_id}/assets/{asset_id}", tags=["Target Approvals"])
@@ -21,7 +23,7 @@ class TargetApproval(RequestBody):
 @router.post("/approvals", status_code=201, dependencies=[Depends(require_json)])
 def add_approval(task_id: ResourceID, asset_id: ResourceID, body: TargetApproval, db: DB):
     with db.connect() as conn:
-        require_task(conn, task_id)
+        require_task(conn, task_id, writable=True)
         row = conn.execute(
             """
             INSERT INTO task_target_approvals (task_id, asset_id, decision, reason)
@@ -61,15 +63,12 @@ def review_scope(task_id: ResourceID, asset_id: ResourceID, db: DB):
         ).fetchone()
         if asset is None:
             raise HTTPException(404, "asset is not registered to this task")
-        rules = conn.execute(
-            """
-            SELECT id, kind, domain, net FROM task_scope
-            WHERE task_id = %s
-              AND kind IN ('root_domain', 'subdomain', 'ip', 'cidr')
-            ORDER BY id
-            """, (task_id,),
-        ).fetchall()
+        # 与授权检查共用已批准的任务及公司规则，排除待审批的资产导入范围。
+        rules = load_scope_rules(conn, task_id)
     try:
-        return review_asset_scope(asset, rules)
+        result = review_asset_scope(asset, rules)
+        for item in result["identifiers"]:
+            item["value"] = public_label(item["value"])
+        return result
     except ValueError as exc:
         raise HTTPException(422, "asset has an invalid stored domain or IP") from exc

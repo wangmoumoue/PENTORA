@@ -2,7 +2,9 @@
 
 from psycopg.types.json import Jsonb
 
-from ..tasks.repository import require_task
+from ..tasks.access import require_task
+from ..tasks.lifecycle import Conflict
+from ..graphs.exploration.service import ExplorationService
 from .models import FindingEvidenceWrite, FindingRetestWrite, FindingUpdate, FindingWrite
 
 FINDING_COLUMNS = (
@@ -12,76 +14,24 @@ FINDING_COLUMNS = (
 )
 
 
-def create_finding_node(conn, exploration_id, *, name, summary, vulnclass, severity,
-                        status, confidence, trigger):
-    payload = {
-        "summary": name,
-        "detail": summary,
-        "vulnclass": vulnclass,
-        "severity": severity,
-        "status": status,
-        "confidence": confidence,
-        "trigger": trigger,
-    }
-    return conn.execute(
-        """
-        INSERT INTO exploration_nodes (exploration_id, kind, state, origin, payload)
-        VALUES (%s, 'finding', 'candidate', 'manual', %s) RETURNING *
-        """, (exploration_id, Jsonb(payload)),
-    ).fetchone()
-
-
-def node_state_for(status, verification):
-    if verification == "false_positive" or status in ("false_positive", "ignored", "duplicate"):
-        return "dismissed"
-    if status in ("confirmed", "resolved", "fixed") or verification == "verified":
-        return "confirmed"
-    if status in ("pending",):
-        return "candidate"
-    return "unconfirmed"
-
-
 class FindingService:
-    def __init__(self, database):
+    def __init__(self, database, exploration=None):
+        self.exploration = exploration or ExplorationService(database)
         self.database = database
 
-    def _finding(self, conn, task_id, finding_id):
+    def _finding(self, conn, task_id, finding_id, *, lock=False):
         row = conn.execute(
-            "SELECT * FROM findings WHERE task_id = %s AND id = %s",
+            "SELECT * FROM findings WHERE task_id = %s AND id = %s" + (" FOR UPDATE" if lock else ""),
             (task_id, finding_id),
         ).fetchone()
         if row is None:
             raise LookupError("finding not found")
         return row
 
-    def _assets(self, conn, asset_ids):
-        if not asset_ids:
-            return []
-        rows = conn.execute(
-            "SELECT id FROM assets WHERE id = ANY(%s::bigint[]) ORDER BY id",
-            (asset_ids,),
-        ).fetchall()
-        found = {row["id"] for row in rows}
-        missing = [asset_id for asset_id in asset_ids if asset_id not in found]
-        if missing:
-            raise ValueError(f"asset ids do not exist: {missing}")
-        return sorted(found)
-
     def create(self, task_id, body: FindingWrite):
-        asset_ids = self._assets_for(task_id, body.asset_ids)
+        asset_ids = sorted(set(body.asset_ids))
         with self.database.connect() as conn:
-            task = require_task(conn, task_id)
-            node = create_finding_node(
-                conn, task["exploration_id"],
-                name=body.name, summary=body.summary, vulnclass=body.vulnclass,
-                severity=body.severity, status="unconfirmed",
-                confidence=body.confidence, trigger=body.trigger,
-            )
-            for asset_id in asset_ids:
-                conn.execute(
-                    "INSERT INTO exploration_anchors (node_id, asset_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                    (node["id"], asset_id),
-                )
+            require_task(conn, task_id, writable=True)
             finding = conn.execute(
                 """
                 INSERT INTO findings (
@@ -90,26 +40,13 @@ class FindingService:
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'manual', %s, 'unconfirmed', %s, %s, 'unverified')
                 RETURNING *
                 """, (
-                    task_id, node["id"], body.vulnclass, body.name, body.severity,
+                    task_id, None, body.vulnclass, body.name, body.severity,
                     body.summary, body.evidence, Jsonb(asset_ids), body.confidence, body.trigger,
                 ),
             ).fetchone()
-            conn.execute(
-                """
-                INSERT INTO activity (
-                    exploration_id, node_id, kind, summary, detail, metadata
-                ) VALUES (%s, %s, 'finding_candidate', %s, %s, %s)
-                """, (
-                    task["exploration_id"], node["id"], body.name, body.summary,
-                    Jsonb({"finding_id": finding["id"], "confidence": finding["confidence"]}),
-                ),
-            )
+            finding["node_id"] = self.exploration.sync_finding_in(conn, task_id, finding["id"])
+            self.exploration.finding_activity_in(conn, task_id, finding["id"], "finding_candidate")
             return finding
-
-    def _assets_for(self, task_id, asset_ids):
-        with self.database.connect() as conn:
-            require_task(conn, task_id)
-            return self._assets(conn, asset_ids)
 
     def list(self, task_id, after_id=0, limit=50, status=None, verification_status=None):
         with self.database.connect() as conn:
@@ -131,9 +68,11 @@ class FindingService:
 
     def update(self, task_id, finding_id, body: FindingUpdate):
         with self.database.connect() as conn:
-            require_task(conn, task_id)
-            current = self._finding(conn, task_id, finding_id)
+            require_task(conn, task_id, writable=True)
+            current = self._finding(conn, task_id, finding_id, lock=True)
             fields = body.model_fields_set
+            if not fields or any(getattr(body, field) is None for field in fields):
+                raise ValueError("non-null changes required")
             update = {}
             for column in (
                 "vulnclass", "name", "severity", "summary", "evidence", "trigger",
@@ -144,44 +83,35 @@ class FindingService:
             status = update.get("status", current["status"])
             verification = update.get("verification_status", current["verification_status"])
             if "status" in fields and "verification_status" not in fields:
-                if status == "confirmed":
+                if status in ("confirmed", "resolved", "fixed"):
                     verification = "verified"
                 elif status == "false_positive":
                     verification = "false_positive"
-                elif status in ("unconfirmed", "pending", "in_progress"):
+                else:
                     verification = "inconclusive" if status == "in_progress" else "unverified"
-            if verification == "verified" and status not in ("confirmed", "resolved", "fixed"):
-                status = "confirmed"
-                update["status"] = status
-            if verification == "false_positive" and status != "false_positive":
-                status = "false_positive"
-                update["status"] = status
-            update["verification_status"] = verification
+            elif "verification_status" in fields and "status" not in fields:
+                if verification == "verified":
+                    status = "confirmed"
+                elif verification == "false_positive":
+                    status = "false_positive"
+                elif status in ("confirmed", "resolved", "fixed", "false_positive"):
+                    status = "unconfirmed"
+            if ((status in ("confirmed", "resolved", "fixed")) != (verification == "verified")
+                    or (status == "false_positive") != (verification == "false_positive")):
+                raise ValueError("inconsistent finding and verification status")
+            update.update(status=status, verification_status=verification)
             assignments = ", ".join(f"{column} = %s" for column in update)
             finding = conn.execute(
                 f"UPDATE findings SET {assignments}, updated_at = now() WHERE id = %s RETURNING *",
                 [*update.values(), finding_id],
             ).fetchone()
-            if current["node_id"] is not None:
-                conn.execute(
-                    "UPDATE exploration_nodes SET state = %s WHERE id = %s",
-                    (node_state_for(status, verification), current["node_id"]),
-                )
-            conn.execute(
-                """
-                INSERT INTO activity (exploration_id, node_id, kind, summary, detail, metadata)
-                SELECT e.id, %s, 'finding_updated', %s, %s, %s
-                FROM explorations e JOIN tasks t ON t.exploration_id = e.id
-                WHERE t.id = %s
-                """, (
-                    current["node_id"], finding["name"], finding["verification_note"],
-                    Jsonb({"finding_id": finding_id, "status": finding["status"]}),
-                    task_id,
-                ),
-            )
+            finding["node_id"] = self.exploration.sync_finding_in(conn, task_id, finding_id)
+            self.exploration.finding_activity_in(conn, task_id, finding_id, "finding_updated")
             return finding
 
     def verify(self, task_id, finding_id, decision, reason):
+        if decision not in ("confirmed", "false_positive", "inconclusive") or not reason.strip():
+            raise ValueError("invalid verification decision or reason")
         status = "confirmed" if decision == "confirmed" else (
             "false_positive" if decision == "false_positive" else "unconfirmed"
         )
@@ -194,8 +124,8 @@ class FindingService:
 
     def bind_evidence(self, task_id, finding_id, body: FindingEvidenceWrite):
         with self.database.connect() as conn:
-            task = require_task(conn, task_id)
-            finding = self._finding(conn, task_id, finding_id)
+            require_task(conn, task_id, writable=True)
+            self._finding(conn, task_id, finding_id, lock=True)
             snapshot = conn.execute(
                 "SELECT 1 FROM task_evidence_snapshots WHERE task_id = %s AND snapshot_id = %s",
                 (task_id, body.snapshot_id),
@@ -217,14 +147,8 @@ class FindingService:
                 RETURNING *
                 """, (finding_id, body.snapshot_id, body.role, body.note, position),
             ).fetchone()
-            conn.execute(
-                """
-                INSERT INTO activity (exploration_id, node_id, kind, summary, metadata)
-                VALUES (%s, %s, 'finding_evidence', %s, %s)
-                """, (
-                    task["exploration_id"], finding["node_id"], "Evidence bound to finding",
-                    Jsonb({"finding_id": finding_id, "snapshot_id": body.snapshot_id}),
-                ),
+            self.exploration.finding_activity_in(
+                conn, task_id, finding_id, "finding_evidence", binding["snapshot_id"], binding_id=binding["id"],
             )
             return binding
 
@@ -253,16 +177,28 @@ class FindingService:
 
     def create_retest(self, task_id, finding_id, body: FindingRetestWrite):
         with self.database.connect() as conn:
-            require_task(conn, task_id)
-            self._finding(conn, task_id, finding_id)
-            return conn.execute(
+            require_task(conn, task_id, writable=True)
+            finding = self._finding(conn, task_id, finding_id, lock=True)
+            # 冻结录入时的业务背景，不复制认证信息或流量正文。
+            snapshot = {field: finding[field] for field in (
+                "id", "node_id", "asset_ids", "name", "summary", "severity", "vulnclass",
+                "status", "verification_status",
+            )}
+            row = conn.execute(
                 """
                 INSERT INTO finding_retests (
                     finding_id, status, verdict, notes, summary, evidence, error,
-                    started_at, finished_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, now(), now()) RETURNING *
+                    snapshot, started_at, finished_at
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,
+                          CASE WHEN %s THEN now() END, CASE WHEN %s THEN now() END)
+                ON CONFLICT (finding_id) WHERE status IN ('pending', 'running')
+                DO NOTHING RETURNING *
                 """, (
                     finding_id, body.status, body.verdict, body.notes,
-                    body.summary, body.evidence, body.error,
+                    body.summary, body.evidence, body.error, Jsonb(snapshot),
+                    body.status != "pending", body.status not in ("pending", "running"),
                 ),
             ).fetchone()
+            if row is None:
+                raise Conflict("finding already has an active retest")
+            return row

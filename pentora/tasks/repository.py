@@ -2,6 +2,7 @@
 
 from psycopg.types.json import Jsonb
 
+from ..graphs.exploration.service import ExplorationService
 from ..governance.access import load_scope_rules
 from ..graphs.asset.scope import add_operator_task_scope, task_scope_record
 from .lifecycle import Conflict, InvalidConfiguration, TaskNotFound
@@ -28,20 +29,10 @@ def entity(row):
     return Task.model_validate({**row, "status": row["logical_status"]})
 
 
-# 确认任务存在且未被删除，返回任务编号和探索编号。
-def require_task(conn, task_id):
-    """在调用方的事务中确认任务存在且未删除，并获取关联的探索编号。"""
-    row = conn.execute(
-        "SELECT id, exploration_id FROM tasks WHERE id=%s AND deleted_at IS NULL", (task_id,),
-    ).fetchone()
-    if not row:
-        raise TaskNotFound(f"task {task_id} not found")
-    return row
-
-
 class TaskRepository:
     # 保存数据库连接工厂，供服务层开启事务。
-    def __init__(self, database):
+    def __init__(self, database, exploration=None):
+        self.exploration = exploration or ExplorationService(database)
         self.transaction = database.connect
         self.read_connection = database.connect
 
@@ -83,17 +74,8 @@ class TaskRepository:
             "SELECT id FROM task_categories WHERE id=%s FOR KEY SHARE", (request.category_id,),
         ).fetchone():
             raise InvalidConfiguration("unknown task category")
-        # 将描述和目标写入 explorations，取得探索编号。
-        exp = conn.execute(
-            "INSERT INTO explorations(description,goal) VALUES (%s,%s) RETURNING id",
-            (request.description, request.goal),
-        ).fetchone()["id"]
-        origin = {"summary": request.goal, "description": request.description, "goal": request.goal}
-        # 向 exploration_nodes 插入初始事实节点，保存原始目标和描述。
-        conn.execute(
-            """INSERT INTO exploration_nodes(exploration_id,kind,state,origin,priority,payload)
-               VALUES (%s,'fact','origin','system',0,%s)""", (exp, Jsonb(origin)),
-        )
+        # 探索、起始事实和约束与任务共用当前事务。
+        exp = self.exploration.initialize_in(conn, request.goal, request.description, request.constraints)
         # 将任务信息和配置写入 tasks，关联探索编号并取得任务编号。
         task_id = conn.execute(
             """INSERT INTO tasks(name,description,goal,exploration_id,timeout_seconds,
@@ -105,12 +87,6 @@ class TaskRepository:
         # 按任务编号逐条登记操作员提交的授权范围。
         for rule in request.scope:
             add_operator_task_scope(conn, task_id, rule.kind, rule.value, rule.reason)
-        # 按探索编号将操作员提交的约束逐条写入 task_constraints。
-        for rule in request.constraints:
-            conn.execute(
-                """INSERT INTO task_constraints(exploration_id,kind,text,origin)
-                   VALUES (%s,%s,%s,'operator')""", (exp, rule.kind, rule.text),
-            )
         # 按任务编号查询并返回新建的任务。
         return self.get(conn, task_id)
 

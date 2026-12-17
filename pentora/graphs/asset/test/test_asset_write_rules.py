@@ -28,7 +28,7 @@ def test_open_ports_validation_and_existing_bad_data_recovery(client, database_d
     assert row["open_ports"] == [{"port": 22, "service": "ssh"}, {"port": 443, "service": ""}]
 
 
-def test_service_auth_merges_by_json_text(client):
+def test_service_auth_merges_by_json_text(client, database_dsn):
     url = "https://auth-merge.example.org"
     for weight in (1, 1.0, 1):
         result = client.post("/api/assets", json={"assets": [
@@ -36,6 +36,9 @@ def test_service_auth_merges_by_json_text(client):
         ]})
         assert result.json()["errors"] is None, result.text
     row = client.get("/api/assets", params={"dsl": f"url=={url}"}).json()["assets"][0]
+    assert "auth" not in row
+    with Database(database_dsn).connect() as conn:
+        row = conn.execute("SELECT auth FROM assets WHERE id=%s", (row["id"],)).fetchone()
     assert len(row["auth"]) == 2
     assert {type(entry["weight"]) for entry in row["auth"]} == {int, float}
 
@@ -61,9 +64,12 @@ def test_related_domains_resolve_company_independently(client, database_dsn):
 
 def test_operator_scope_writes_are_approved_and_batch_scope_is_not(client, database_dsn, artex_task):
     task_id = artex_task["id"]
+    assert client.post(f"/api/tasks/{task_id}/scope", json={
+        "kind": "root_domain", "value": "operator.example.org",
+    }).status_code == 422
     response = client.post(
         f"/api/tasks/{task_id}/scope",
-        json={"kind": "root_domain", "value": "operator.example.org", "reason": "operator decision"},
+        json={"kind": "root_domain", "value": "example.org", "reason": "operator decision"},
     )
     assert response.status_code == 200, response.text
     body = response.json()
@@ -191,9 +197,12 @@ def test_task_scope_supports_artex_kinds_and_company_egress(client, database_dsn
 
 def test_target_import_marks_manual_rules_approved(client, database_dsn, artex_task):
     task_id = artex_task["id"]
+    assert client.post(f"/api/tasks/{task_id}/targets/import", json={
+        "targets": ["rollback.example.net", "https://url.example.net/app"],
+    }).status_code == 422
     imported = client.post(
         f"/api/tasks/{task_id}/targets/import",
-        json={"targets": ["imported.example.net", "10.20.0.0/24", "https://url.example.net/app"]},
+        json={"targets": ["imported.example.net", "10.20.0.0/24", "url.example.net"]},
     )
     assert imported.status_code == 200, imported.text
     assert imported.json()["count"] == 3
@@ -204,7 +213,8 @@ def test_target_import_marks_manual_rules_approved(client, database_dsn, artex_t
             "FROM task_scope WHERE task_id = %s ORDER BY id",
             (task_id,),
         ).fetchall()
-    assert {row["kind"] for row in rows} == {"root_domain", "cidr", "subdomain"}
+    assert {row["kind"] for row in rows} == {"cidr", "subdomain"}
+    assert len(rows) == 3
     assert all(row["approved_by_operator"] for row in rows)
 
     checked = client.post(

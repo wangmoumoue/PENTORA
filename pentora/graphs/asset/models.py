@@ -12,7 +12,7 @@ from psycopg.types.json import Jsonb
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
 from pentora.server.api import MAX_ID
-from ..common import Description, Label, PositiveID, RequestBody, database_text
+from ..common import Description, Label, PositiveID, RequestBody, database_text, validate_json
 
 AssetType = Literal[
     "root_domain", "subdomain", "ip", "app", "service", "endpoint",
@@ -35,6 +35,8 @@ Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=
 def normalize_domain(value: str) -> str:
     domain = value.removesuffix(".").encode("idna").decode("ascii").lower()
     label_pattern = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if all(label.isdigit() for label in domain.split(".")):
+        raise ValueError("numeric address is not a domain")
     if len(domain) > 253 or not all(re.fullmatch(label_pattern, part) for part in domain.split(".")):
         raise ValueError("invalid domain name")
     return domain
@@ -43,7 +45,10 @@ def normalize_domain(value: str) -> str:
 def normalize_ip(value: str) -> str:
     if "%" in value:
         raise ValueError("IP zone identifiers are unsupported")
-    return str(ip_address(value))
+    try:
+        return str(ip_address(value))
+    except ValueError:
+        raise ValueError("invalid IP address") from None
 
 
 Domain = Annotated[Identifier, AfterValidator(normalize_domain)]
@@ -54,13 +59,16 @@ MetadataList = Annotated[list[Identifier], Field(max_length=100)]
 def normalize_network(value: str) -> str:
     if "/" not in value or "%" in value:
         raise ValueError("CIDR requires an address and prefix")
-    return str(ip_network(value, strict=True))
+    try:
+        return str(ip_network(value, strict=True))
+    except ValueError:
+        raise ValueError("invalid CIDR") from None
 
 
 def normalize_url(value: str) -> str:
     """Normalize an HTTP(S) URL without credentials or a fragment."""
     database_text(value)
-    if any(char.isspace() for char in value):
+    if any(char.isspace() or ord(char) < 32 for char in value):
         raise ValueError("url must not contain whitespace")
     if len(value.encode("utf-8")) > 2000:
         raise ValueError("url exceeds 2000 UTF-8 bytes")
@@ -84,6 +92,8 @@ def normalize_url(value: str) -> str:
         port = parts.port
     except ValueError as exc:
         raise ValueError("url contains an invalid port") from exc
+    if port == 0 or parts.netloc.endswith(":"):
+        raise ValueError("invalid URL port")
     default_port = 80 if parts.scheme == "http" else 443
     netloc = hostname if port in (None, default_port) else f"{hostname}:{port}"
     path = parts.path or "/"
@@ -93,13 +103,16 @@ def normalize_url(value: str) -> str:
     return normalized
 
 
-def normalize_asset_url(value: str) -> str:
-    parts = urlsplit(value)
-    authority = parts.netloc.rsplit("@", 1)[-1].lower()
-    path = parts.path
-    if path == "/" and not parts.query and not parts.fragment:
-        path = ""
-    return urlunsplit((parts.scheme.lower(), authority, path, parts.query, parts.fragment))
+def public_label(value: str) -> str:
+    """普通视图不返回网址凭据、查询参数或片段，兼容历史数据。"""
+    if not value:
+        return value
+    if "://" in value:
+        value = value.split("?", 1)[0].split("#", 1)[0]
+        value = re.sub(r"(://)[^/?#]*@", r"\1", value)
+    if re.search(r"(?i)bearer\s+|(?:password|secret|token|api[_-]?key|密码|密钥)\s*[:=]", value):
+        return "[redacted]"
+    return value
 
 
 def normalize_icp(value: str) -> str:
@@ -137,7 +150,6 @@ class AssetRecord(RequestBody):
     bundle_id: str | None = None
     app_name: str | None = None
     category: str | None = None
-    app_description: str | None = None
     app_icp: str | None = None
     url: str | None = None
     service_type: Literal["http", "other"] | None = None
@@ -145,12 +157,8 @@ class AssetRecord(RequestBody):
     favicon_mmh3: str | None = None
     status_code: int | None = None
     content_length: int | None = None
-    page_title: str | None = None
     technologies: list[str] | None = None
-    auth: list[dict] | None = None
     method: str | None = None
-    params: list[dict] | None = None
-    extra: dict | None = None
     task_source: str | None = None
     task_source_summary: str | None = None
     task_source_node_id: int | None = None
@@ -161,6 +169,17 @@ class AssetRecord(RequestBody):
             key: row[key] for key in cls.model_fields
             if key in row and (key == "task_ids" or row[key] not in (None, "", [], {}))
         }
+        for field, value in data.items():
+            if isinstance(value, str):
+                data[field] = public_label(value)
+            elif field in ("record_value", "technologies", "bound_domains"):
+                data[field] = [public_label(item) for item in value]
+        if "open_ports" in data:
+            data["open_ports"] = [
+                {"port": item["port"], "service": public_label(item.get("service", ""))}
+                for item in data["open_ports"] if isinstance(item, dict) and isinstance(item.get("port"), int)
+                and isinstance(item.get("service", ""), str)
+            ]
         return cls.model_validate(data).model_dump(mode="json", exclude_none=True)
 
 
@@ -190,7 +209,7 @@ class AssetDetails(RequestBody):
     root_domain: Domain | None = None
     ip: IPAddress | None = None
     c_segment: Annotated[Identifier, AfterValidator(normalize_network)] | None = None
-    port: Annotated[int, Field(ge=1, le=65535)] | None = None
+    port: Annotated[int, Field(strict=True, ge=1, le=65535)] | None = None
     icp: Label | None = None
     favicon_mmh3: Label | None = None
     open_ports: Annotated[list[OpenPortWrite], Field(max_length=100)] = Field(default_factory=list)
@@ -225,6 +244,16 @@ class AssetWrite(AssetDetails):
 
     @model_validator(mode="after")
     def normalize_identifier(self):
+        for value in (self.extra, self.auth, self.params):
+            validate_json(value)
+        if self.type == "subdomain" and self.record_type:
+            self.record_type = self.record_type.upper()
+            if self.record_type in ("A", "AAAA"):
+                version = 4 if self.record_type == "A" else 6
+                for raw in self.record_value or []:
+                    for part in raw.split(","):
+                        if ip_address(normalize_ip(part.strip())).version != version:
+                            raise ValueError("DNS address family mismatch")
         if self.identifier is None:
             self.identifier = {
                 "root_domain": self.domain, "subdomain": self.domain, "ip": self.ip,
@@ -241,12 +270,25 @@ class AssetWrite(AssetDetails):
         if self.type == "endpoint" or (self.type == "service" and self.url):
             if not self.url:
                 raise ValueError("url is required")
-            self.url = normalize_asset_url(self.url)
+            self.url = normalize_url(self.url)
             if self.service_ip is not None:
                 self.ip = self.service_ip
             parts = urlsplit(self.url)
-            self.domain = parts.hostname
-            self.port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+            if self.port is not None and self.port != port:
+                raise ValueError("port conflicts with URL")
+            self.port = port
+            try:
+                address = normalize_ip(parts.hostname)
+            except ValueError:
+                if self.domain and self.domain != parts.hostname:
+                    raise ValueError("domain conflicts with URL")
+                self.domain = parts.hostname
+            else:
+                if self.domain or self.root_domain or (self.ip and self.ip != address):
+                    raise ValueError("IP conflicts with URL")
+                self.domain = self.root_domain = None
+                self.ip = address
             if self.type == "endpoint" and not self.method:
                 raise ValueError("method is required")
             if self.type == "service":
@@ -259,7 +301,10 @@ class AssetWrite(AssetDetails):
             self.service_name = self.service_name.strip().lower()
         if self.type in ("service", "endpoint"):
             if self.domain:
-                self.root_domain = publicsuffix2.get_sld(self.domain, strict=True) or self.domain
+                root = publicsuffix2.get_sld(self.domain, strict=True) or self.domain
+                if self.root_domain and self.root_domain != root:
+                    raise ValueError("root_domain conflicts with host")
+                self.root_domain = root
             if self.ip:
                 address = ip_address(self.ip)
                 prefix = 24 if address.version == 4 else 48
@@ -281,6 +326,8 @@ class AssetWrite(AssetDetails):
             prefix = 24 if address.version == 4 else 48
             self.c_segment = str(ip_network(f"{self.identifier}/{prefix}", strict=False))
         if self.method is not None:
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", self.method):
+                raise ValueError("invalid HTTP method")
             self.method = self.method.upper()
 
         identity_fields = {}

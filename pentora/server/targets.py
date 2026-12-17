@@ -5,14 +5,12 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import Field, ValidationError
 
-from ipaddress import ip_address
-from urllib.parse import urlsplit
-
+from pentora.tasks.access import require_task
+from pentora.graphs.asset.models import public_label
 from pentora.server.api import DB, ResourceID, require_json
 from pentora.graphs.asset.models import ScopeWrite
 from pentora.graphs.asset.scope import ScopeStore
 from pentora.graphs.common import Description, RequestBody
-from pentora.tasks.repository import require_task
 from pentora.governance.access import evaluate_targets, load_scope_rules, parse_target
 
 router = APIRouter(prefix="/api/tasks", tags=["Target Scope"])
@@ -32,32 +30,22 @@ class ScopeCheck(RequestBody):
 def import_targets(task_id: ResourceID, body: TargetImport, db: DB):
     rows = []
     with db.connect() as conn:
-        require_task(conn, task_id)
+        require_task(conn, task_id, writable=True)
         store = ScopeStore(db, company=False)
         for raw in body.targets:
             try:
                 target = parse_target(raw)
+                # 无法表达路径级授权，要求用户改用明确的主机或网络范围。
                 if target.kind == "url":
-                    host = urlsplit(target.value).hostname
-                    if host is None:
-                        raise ValueError("url has no hostname")
-                    try:
-                        ip_address(host)
-                    except ValueError:
-                        kind, value = "subdomain", host
-                    else:
-                        kind, value = "ip", host
-                elif target.kind == "domain":
-                    kind, value = "root_domain", target.value
-                else:
-                    kind, value = target.kind, target.value
-                scope = ScopeWrite(kind=kind, value=value, reason=body.reason)
-            except (ValueError, ValidationError) as exc:
-                raise HTTPException(422, f"invalid target {raw!r}") from exc
-            rows.append(ScopeStore.present(store.save_in(
-                conn, task_id, scope, source=body.source,
-                approved_by_operator=body.source == "manual",
-            )))
+                    raise ValueError("explicit host required")
+                kind = "subdomain" if target.kind == "domain" else target.kind
+                scope = ScopeWrite(kind=kind, value=target.value, reason=body.reason)
+                rows.append(ScopeStore.present(store.save_in(
+                    conn, task_id, scope, source=body.source,
+                    approved_by_operator=body.source == "manual",
+                )))
+            except (ValueError, ValidationError):
+                raise HTTPException(422, "invalid target; specify an exact host, IP or CIDR") from None
     return {"task_id": task_id, "count": len(rows), "targets": rows}
 
 
@@ -65,9 +53,11 @@ def import_targets(task_id: ResourceID, body: TargetImport, db: DB):
 def check_scope(task_id: ResourceID, body: ScopeCheck, db: DB):
     try:
         targets = [parse_target(raw) for raw in body.targets]
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+    except ValueError:
+        raise HTTPException(422, "invalid target") from None
     with db.connect() as conn:
         require_task(conn, task_id)
         decisions = evaluate_targets(load_scope_rules(conn, task_id), targets)
+    for item in decisions:
+        item["value"] = public_label(item["value"])
     return {"task_id": task_id, "allowed": all(d["allowed"] for d in decisions), "targets": decisions}

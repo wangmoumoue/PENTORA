@@ -8,7 +8,8 @@ from psycopg.rows import dict_row
 
 SCHEMA_LOCK = 7337741001
 SCHEMA_SQL = Path(__file__).with_name("pentora_sql")
-CORE_VERSION = 32
+CORE_VERSION = 33
+V32_CHECKSUM = "005bdecc34bf22c655aaf8e199f6fcdf74e4729eb3714760d0e5516b4b6da7f9"
 PREVIOUS_CORE_VERSION = 31
 PREVIOUS_CORE_CHECKSUM = "a94bed63a3e18042d36e095fb1a0b3db07c30c11e84f14857add010c83c080b3"
 CORE_NAME = "pentora_core"
@@ -68,7 +69,11 @@ class Database:
                     return
                 if not upgrade:
                     raise RuntimeError("legacy database requires an explicit PENTORA MVP schema upgrade")
-                if PREVIOUS_CORE_VERSION in applied:
+                if 32 in applied:
+                    previous = applied[32]
+                    if max(applied) != 32 or previous.get("name") != CORE_NAME or previous.get("checksum") != V32_CHECKSUM:
+                        raise RuntimeError("database migration ledger differs from the version 32 baseline")
+                elif PREVIOUS_CORE_VERSION in applied:
                     previous = applied[PREVIOUS_CORE_VERSION]
                     if (
                         max(applied) != PREVIOUS_CORE_VERSION
@@ -86,7 +91,9 @@ class Database:
                         raise RuntimeError("unsupported legacy migration ledger")
                     conn.execute((SCHEMA_SQL / "prune.sql").read_text(encoding="utf-8"))
                     conn.execute((SCHEMA_SQL / migration).read_text(encoding="utf-8"))
-                conn.execute((SCHEMA_SQL / "trim_columns.sql").read_text(encoding="utf-8"))
+                if 32 not in applied:
+                    conn.execute((SCHEMA_SQL / "trim_columns.sql").read_text(encoding="utf-8"))
+                conn.execute((SCHEMA_SQL / "finding_candidate.sql").read_text(encoding="utf-8"))
             conn.execute(
                 "INSERT INTO schema_migrations (version, name, checksum) VALUES (%s, %s, %s)",
                 (CORE_VERSION, CORE_NAME, checksum),
