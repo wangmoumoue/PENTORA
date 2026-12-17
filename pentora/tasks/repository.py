@@ -71,24 +71,30 @@ class TaskRepository:
 
     # 在同一事务中创建探索、初始事实节点、任务、授权范围和执行约束。
     def create(self, conn, request):
+        # 检查指定的模型配置是否存在。
         self.validate_profile(conn, request.llm_profile_id)
+        # 查询 companies，确认指定的公司存在。
         if request.company_id and not conn.execute(
             "SELECT id FROM companies WHERE id=%s FOR KEY SHARE", (request.company_id,),
         ).fetchone():
             raise InvalidConfiguration("unknown company")
+        # 查询 task_categories，确认指定的任务分类存在。
         if request.category_id and not conn.execute(
             "SELECT id FROM task_categories WHERE id=%s FOR KEY SHARE", (request.category_id,),
         ).fetchone():
             raise InvalidConfiguration("unknown task category")
+        # 将描述和目标写入 explorations，取得探索编号。
         exp = conn.execute(
             "INSERT INTO explorations(description,goal) VALUES (%s,%s) RETURNING id",
             (request.description, request.goal),
         ).fetchone()["id"]
         origin = {"summary": request.goal, "description": request.description, "goal": request.goal}
+        # 向 exploration_nodes 插入初始事实节点，保存原始目标和描述。
         conn.execute(
             """INSERT INTO exploration_nodes(exploration_id,kind,state,origin,priority,payload)
                VALUES (%s,'fact','origin','system',0,%s)""", (exp, Jsonb(origin)),
         )
+        # 将任务信息和配置写入 tasks，关联探索编号并取得任务编号。
         task_id = conn.execute(
             """INSERT INTO tasks(name,description,goal,exploration_id,timeout_seconds,
                       llm_profile_id,category_id,coverage_enabled,company_id)
@@ -96,13 +102,16 @@ class TaskRepository:
             (request.name, request.description, request.goal, exp, request.timeout_seconds,
              request.llm_profile_id, request.category_id, request.coverage_enabled, request.company_id),
         ).fetchone()["id"]
+        # 按任务编号逐条登记操作员提交的授权范围。
         for rule in request.scope:
             add_operator_task_scope(conn, task_id, rule.kind, rule.value, rule.reason)
+        # 按探索编号将操作员提交的约束逐条写入 task_constraints。
         for rule in request.constraints:
             conn.execute(
                 """INSERT INTO task_constraints(exploration_id,kind,text,origin)
                    VALUES (%s,%s,%s,'operator')""", (exp, rule.kind, rule.text),
             )
+        # 按任务编号查询并返回新建的任务。
         return self.get(conn, task_id)
 
     # 查询直接登记在任务上的范围条目，并整理为接口返回格式。

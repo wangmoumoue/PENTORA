@@ -37,6 +37,7 @@ class TaskService:
                     normalize_network(rule.value)
                 else:
                     domain = normalize_domain(rule.value)
+                    #判断用户声明的根域名是否为真，防止子域名被当作根域名的情况
                     if rule.kind == "root_domain" and registrable_domain(domain) != domain:
                         raise ValueError("use subdomain for an exact host")
             except ValueError as exc:
