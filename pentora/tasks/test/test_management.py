@@ -103,6 +103,7 @@ def test_timeout_excludes_pause(client):
 
 
 @pytest.mark.parametrize("result", [TaskStatus.COMPLETED, TaskStatus.FAILED])
+@pytest.mark.usefixtures("simulated_executor")
 def test_executor_result(client, result):
     url = create(client)
     started = client.post(url + "/start").json()
@@ -244,6 +245,7 @@ def test_delete_requires_confirmed_stop(client, monkeypatch):
     assert runtime.closed and not runtime.handle.is_alive()
 
 
+@pytest.mark.usefixtures("simulated_executor")
 def test_completion_and_stop_only_settle_once(client):
     url = create(client)
     client.post(url + "/start").raise_for_status()

@@ -1,0 +1,98 @@
+"""将任务执行器协议与引擎装配在一起，生产启动不导入测试替身。"""
+
+from pentora.engine import ControlUnknown, Engine
+from pentora.graphs.asset.service import AssetService
+from pentora.tasks.manager import TaskManager
+from pentora.tasks.models import TaskStatus
+from pentora.tasks.runtime import TaskRuntime
+
+
+class EngineControl:
+    def __init__(self, engine, task_id, run_id, agents, authorize):
+        self.engine = engine
+        self.task_id = task_id
+        self.run_id = run_id
+        self.agents = agents
+        self.authorize = authorize
+        self.summary = None
+        self.result = None
+        self.stop_pending = False
+
+    def start(self):
+        # 等待任务事务提交后由 sync_budget 放行，不提前执行工作。
+        return self.engine.start(self.task_id, self.run_id, self.agents, deferred=True, authorize=self.authorize)
+
+    def _invoke(self, operation, *args, **kwargs):
+        try:
+            return operation(self.run_id, *args, **kwargs)
+        except ControlUnknown as exc:
+            # 保持 TaskManager 的 operation 句柄，实际回调结束后按持久状态复核。
+            exc.future.result()
+            raise
+
+    def freeze(self):
+        self.stop_pending = self._invoke(self.engine.freeze)
+
+    def pause(self):
+        self._invoke(self.engine.pause)
+
+    def resume(self):
+        self._invoke(self.engine.resume, deferred=True)
+
+    def sync_budget(self, budget, sampled_at=None):
+        self._invoke(self.engine.activate, budget, sampled_at)
+
+    def stop(self):
+        try:
+            self.engine.stop(self.run_id)
+        except TimeoutError:
+            self.stop_pending = True
+            raise
+
+    def status(self):
+        # 删除先关闭执行器，若删除事务回滚，仍需用原结果重试结算。
+        if self.result is not None:
+            return TaskStatus(self.result.state)
+        snapshot = self.engine.get_status(self.run_id)
+        if snapshot["alive"]:
+            if snapshot["state"] in ("running", "paused"):
+                return TaskStatus(snapshot["state"])
+            raise RuntimeError("engine transition pending")
+        result = self.engine.wait(self.run_id)
+        self.result = result
+        if result.simulated:
+            # 在任务结算事务内附加真实计数，不写人工 note 或原始文档。
+            self.summary = {"source": "mock", "completed": result.completed,
+                            "records": result.records, "error": result.error}
+        return TaskStatus(result.state)
+
+    def close(self):
+        rt = self.engine.active_runtime
+        if rt and rt.run_id == self.run_id:
+            self.engine.stop(self.run_id)
+            self.engine.release(self.run_id)
+
+
+def assemble_engine(database, exploration, repository, config=None, agent_factory=None):
+    engine = Engine(exploration, AssetService(database), config)
+
+    def runtime_factory(task_id, exploration_id, run_id, runtime_config):
+        agents = None
+        if agent_factory:
+            agents = agent_factory(task_id, run_id, engine.exploration_service, engine.asset_service)
+
+        def authorize():
+            # 工作准入复用任务仓储，用独立短连接核对本批次的授权与约束。
+            with repository.read_connection() as conn:
+                task = repository.get(conn, task_id)
+                return (task.run_id == run_id and task.status == TaskStatus.RUNNING
+                        and task.exploration_id == exploration_id
+                        and set(runtime_config.scope) <= set(repository.approved(conn, task_id))
+                        and runtime_config.constraints == tuple(
+                            (c["kind"], c["text"]) for c in repository.constraints(conn, exploration_id)))
+
+        control = EngineControl(engine, task_id, run_id, agents, authorize)
+        return TaskRuntime(task_id, exploration_id, run_id, runtime_config, control,
+                           max_workers=engine.config.workers)
+
+    return engine, TaskManager(runtime_factory)

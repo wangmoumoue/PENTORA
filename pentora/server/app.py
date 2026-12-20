@@ -22,7 +22,7 @@ from pentora.findings.service import FindingService
 from pentora.config import Settings
 from pentora.database import Database
 from pentora.tasks.lifecycle import Conflict, ExecutionError, InvalidConfiguration, TaskNotFound, UnauthorizedScope
-from pentora.tasks.manager import TaskManager
+from pentora.server.engine import assemble_engine
 from pentora.tasks.repository import TaskRepository
 from pentora.tasks.service import TaskService
 from pentora.server.evidence import router as evidence_router
@@ -34,7 +34,7 @@ from pentora.server.platform import router as platform_router
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, engine_config=None, agent_factory=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         config = settings or Settings.load()
@@ -45,14 +45,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         graph = ExplorationService(database)
         app.state.exploration = graph
         app.state.findings = FindingService(database, graph)
-        service = TaskService(TaskRepository(database, graph), TaskManager())
+        repository = TaskRepository(database, graph)
+        engine, manager = assemble_engine(database, graph, repository, engine_config, agent_factory)
+        app.state.engine = engine
+        app.state.assets = engine.asset_service
+        service = TaskService(repository, manager)
         app.state.tasks = service
         await run_in_threadpool(service.recover)
         logger.info("PostgreSQL ready with the PENTORA schema")
         try:
             yield
         finally:
-            await run_in_threadpool(service.close)
+            try:
+                await run_in_threadpool(service.close)
+            finally:
+                await run_in_threadpool(engine.close)
 
     app = FastAPI(title="PENTORA", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])

@@ -1,10 +1,12 @@
 """任务运行时、执行控制接口和本地模拟执行器。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from threading import Condition, Thread
 from time import monotonic
 from typing import Protocol
 
+from .lifecycle import now
 from .models import TaskStatus as S
 
 
@@ -17,10 +19,13 @@ class RuntimeConfig:
 
 
 class RunControl(Protocol):
+    summary: dict | None
+    stop_pending: bool
+    def freeze(self) -> None: ...
     def start(self) -> Thread: ...
     def pause(self) -> None: ...
     def resume(self) -> None: ...
-    def sync_budget(self, budget: float | None) -> None: ...
+    def sync_budget(self, budget: float | None, sampled_at: float | None = None) -> None: ...
     def stop(self) -> None: ...
     def status(self) -> S: ...
     def close(self) -> None: ...
@@ -28,6 +33,12 @@ class RunControl(Protocol):
 
 class MockExecutor:
     """等待模拟结果、停止信号或运行时间耗尽，期间不访问目标。"""
+
+    stop_pending = False
+    summary = None
+
+    def freeze(self):
+        self.pause()
 
     def __init__(self, config: RuntimeConfig):
         self.condition = Condition()
@@ -54,10 +65,10 @@ class MockExecutor:
                 self.condition.notify_all()
 
     # 以已提交的截止时间为准，修正补偿或事务耗时造成的偏差。
-    def sync_budget(self, budget):
+    def sync_budget(self, budget, sampled_at=None):
         with self.condition:
             self.budget = budget
-            self.since = monotonic()
+            self.since = monotonic() if sampled_at is None else sampled_at
             self.condition.notify_all()
 
     def _run(self):
@@ -129,6 +140,13 @@ class TaskRuntime:
     intent: tuple[str, str] | None = None
     last_error: str = ""
     retries: int = 0
+    max_workers: int = 1
+    # 同一运行固定 UTC 锚点，后续持续时间只使用单调时钟。
+    utc_origin: datetime = field(default_factory=now)
+    tick_origin: float = field(default_factory=lambda: monotonic())
+
+    def current_time(self):
+        return self.utc_origin + timedelta(seconds=monotonic() - self.tick_origin)
 
     @classmethod
     def simulated(cls, task_id, exploration_id, run_id, config):

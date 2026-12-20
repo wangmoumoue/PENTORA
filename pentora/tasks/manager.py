@@ -85,6 +85,9 @@ class TaskManager:
                 try:
                     if rt.handle and rt.handle.is_alive():
                         rt.handle.join(0.2)
+                        # 停止已受理时等待原线程退出，不消耗数据库结算重试次数。
+                        if rt.handle.is_alive() and rt.control.stop_pending:
+                            continue
                     else:
                         sleep(0.05)
                     if rt.operation and rt.operation.is_alive():

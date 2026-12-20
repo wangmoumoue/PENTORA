@@ -60,3 +60,10 @@ def artex_task(client):
     response = client.post("/api/tasks", json={"name": "Graph API fixture", "goal": "review inventory"})
     assert response.status_code == 201, response.text
     return response.json()
+
+
+@pytest.fixture
+def simulated_executor(client, monkeypatch):
+    """仅为直接操纵旧执行器内部状态的回归用例装配该替身。"""
+    from pentora.tasks.runtime import TaskRuntime
+    monkeypatch.setattr(client.app.state.tasks.manager, "runtime_factory", TaskRuntime.simulated)

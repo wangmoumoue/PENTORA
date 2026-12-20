@@ -18,6 +18,7 @@ def root(domain):
 
 
 @pytest.mark.parametrize("status", ["completed", "failed", "stopped", "timeout"])
+@pytest.mark.usefixtures("simulated_executor")
 def test_terminal(client, status):
     name = f"freeze-{status}.org"
     rule = {"kind": "root_domain", "value": name}

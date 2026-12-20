@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from psycopg import Error, OperationalError, errors
 
@@ -26,9 +26,9 @@ router = APIRouter(prefix="/api", tags=["Asset Graph"])
 JSON = [Depends(require_json)]
 
 
-def asset_service(db: DB):
+def asset_service(request: Request):
     try:
-        yield AssetService(db)
+        yield request.app.state.assets
     except AssetNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
     except AssetInUse as exc:

@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import logging
 import re
+from time import monotonic
 
 from pydantic import ValidationError, TypeAdapter
 
@@ -101,17 +102,28 @@ class TaskService:
         return RuntimeConfig(remaining(task, now()), task.llm_profile_id, rules,
                              tuple((c["kind"], c["text"]) for c in constraints))
 
+    def _sync_budget(self, rt, task):
+        # 采样时刻随剩余时长一起传递，控制线程与事件循环排队也消耗预算。
+        sampled_at = monotonic()
+        self.manager.invoke(rt, "sync_budget", remaining(task, rt.current_time()), sampled_at)
+
     # 同步更新任务和运行批次的状态，并写入审计记录。
     def _save(self, conn, task, action, status, reason="", requested=""):
         previous = task.status
-        transition(task, status, reason)
+        rt = self.manager.get(task.id)
+        if rt and rt.run_id != task.run_id:
+            rt = None
+        transition(task, status, reason, at=rt.current_time() if rt else None)
         self.repo.save(conn, task, previous)
         if status == S.INTERRUPTED:
             self.repo.interrupt_runs(conn, task.id)
         elif task.run_id and not (previous == S.INTERRUPTED and status == S.STOPPED):
             self.repo.update_run(conn, task)
         error = reason if status in (S.FAILED, S.TIMEOUT) else ""
-        if requested and requested != reason:
+        summary = rt.control.summary if rt and status in FINAL | {S.INTERRUPTED} else None
+        if summary:
+            self.repo.audit(conn, task, action, previous, error, requested=requested, summary=summary)
+        elif requested and requested != reason:
             self.repo.audit(conn, task, action, previous, error, requested=requested)
         else:
             self.repo.audit(conn, task, action, previous, error)
@@ -191,7 +203,7 @@ class TaskService:
                 if self.manager.invoke(rt, "status") != status:
                     raise ExecutionError(f"{action} not confirmed")
             result = self._commit(task, action, status, reason, run_id if launch else None)
-            self.manager.invoke(rt, "sync_budget", remaining(result, now()))
+            self._sync_budget(rt, result)
             return result
         except Exception:
             self._repair(rt)
@@ -203,9 +215,18 @@ class TaskService:
             task = self.repo.get(conn, before.id, lock=True)
             if (task.run_id, task.status) != (before.run_id, before.status):
                 raise Conflict("task changed")
+            if status == S.RUNNING:
+                rt = self.manager.get(task.id)
+                if not rt or rt.run_id != (run_id or task.run_id):
+                    raise Conflict("run changed")
+                verified = self._config(conn, task)
+                if (verified.scope != rt.config.scope or verified.constraints != rt.config.constraints
+                        or verified.llm_profile_id != rt.config.llm_profile_id):
+                    raise Conflict("runtime configuration changed")
             if run_id is not None:
                 task.run_id = run_id
-                self.repo.new_run(conn, task)
+                rt = self.manager.get(task.id)
+                self.repo.new_run(conn, task, rt.max_workers if rt and rt.run_id == run_id else 1)
             if status:
                 requested = ""
                 if action in ("stop", "interrupt", "delete") and status not in (S.STOPPED, S.INTERRUPTED):
@@ -228,13 +249,17 @@ class TaskService:
                 outcome = S.FAILED
             if action == "delete":
                 self.manager.invoke(rt, "close")
+            if not reason and rt.control.summary:
+                error = rt.control.summary["error"]
+                if error in ("authorization_revoked", "authorization_unavailable"):
+                    reason = error.replace("_", " ")
             result = self._commit(task, action, outcome, reason or outcome.value)
             self.manager.release(rt)
             return result
         except Exception:
             rt.last_error = "settlement_pending"
             if (rt.handle and rt.handle.is_alive() and not rt.operation.is_alive()
-                    and not retry):
+                    and not retry and not rt.control.stop_pending):
                 rt.intent = None
                 rt.last_error = ""
             raise
@@ -264,15 +289,14 @@ class TaskService:
             # 无法核实授权时冻结模拟执行，恢复连接后再按持久化预算校准。
             rt.last_error = "verification_unavailable"
             if alive and self.manager.invoke(rt, "status") == S.RUNNING:
-                self.manager.invoke(rt, "pause")
+                self.manager.invoke(rt, "freeze")
             raise
         if task.run_id != rt.run_id or task.status not in ACTIVE:
             self.manager.release(rt)
             return
         if not authorized:
+            # 授权已撤销，直接停止，避免普通暂停超时后重新放行。
             rt.intent = rt.intent or ("stop", "authorization revoked")
-            # 先冻结执行，即使停止确认阻塞也不再继续运行。
-            self.manager.invoke(rt, "pause")
         if self.manager.closed and not rt.intent and alive:
             rt.intent = ("interrupt", "interrupted")
         if rt.intent or not alive:
@@ -283,11 +307,11 @@ class TaskService:
             actual = self.manager.invoke(rt, "status")
             if actual in ACTIVE and actual != task.status:
                 if task.status == S.RUNNING:
-                    self.manager.invoke(rt, "sync_budget", remaining(task, now()))
+                    self._sync_budget(rt, task)
                 self.manager.invoke(rt, "resume" if task.status == S.RUNNING else "pause")
                 if self.manager.invoke(rt, "status") != task.status:
                     raise ExecutionError("compensation failed")
-            self.manager.invoke(rt, "sync_budget", remaining(task, now()))
+            self._sync_budget(rt, task)
             rt.last_error = ""
 
     # 重试耗尽后允许人工复核，仍以执行器实际结果为准。

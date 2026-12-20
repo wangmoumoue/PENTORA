@@ -124,11 +124,11 @@ class TaskRepository:
             "SELECT nextval(pg_get_serial_sequence('agent_runs','id')) AS id"
         ).fetchone()["id"]
 
-    def new_run(self, conn, task):
+    def new_run(self, conn, task, max_workers=1):
         conn.execute(
             """INSERT INTO agent_runs(id,task_id,state,max_workers)
-               OVERRIDING SYSTEM VALUE VALUES (%s,%s,'running',1)""",
-            (task.run_id, task.id),
+               OVERRIDING SYSTEM VALUE VALUES (%s,%s,'running',%s)""",
+            (task.run_id, task.id, max_workers),
         )
 
     # 仅在原状态仍匹配时更新任务状态、时间和结束原因。
@@ -171,9 +171,11 @@ class TaskRepository:
         ) if row["logical_status"] != S.INTERRUPTED]
 
     # 记录任务操作、状态变化、运行批次和失败原因。
-    def audit(self, conn, task, action, previous=None, error="", *, requested=""):
+    def audit(self, conn, task, action, previous=None, error="", *, requested="", summary=None):
         metadata = {"task_id": task.id, "run_id": task.run_id, "action": action,
                     "previous_status": previous, "status": task.status, "reason": error or task.end_reason}
+        if summary:
+            metadata["execution"] = summary
         if requested:
             metadata["requested_reason"] = requested
         conn.execute(

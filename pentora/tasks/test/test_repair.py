@@ -80,6 +80,7 @@ def test_f1_lost_ack(client, monkeypatch):
     svc.control(task_id, "stop", "done")
 
 
+@pytest.mark.usefixtures("simulated_executor")
 def test_f2_retry_result_and_cleanup(running, monkeypatch):
     svc, rt = running
     fail_audit(monkeypatch, svc, "result")
@@ -137,6 +138,7 @@ def test_f4_stop_reason(running, monkeypatch):
 
 
 @pytest.mark.parametrize("action", ["pause", "resume"])
+@pytest.mark.usefixtures("simulated_executor")
 def test_f5_budget_rollback(running, monkeypatch, action):
     svc, rt = running
     if action == "resume":
@@ -188,6 +190,7 @@ def test_f8_internal_validation(running):
     assert rt.control.status() == S.RUNNING
 
 
+@pytest.mark.usefixtures("simulated_executor")
 def test_f9_retry_exhausted(running, monkeypatch):
     svc, rt = running
     fail_audit(monkeypatch, svc, "result", count=3)
@@ -199,6 +202,7 @@ def test_f9_retry_exhausted(running, monkeypatch):
     settled(svc, rt, S.FAILED)
 
 
+@pytest.mark.usefixtures("simulated_executor")
 def test_f9_worker_exception(client, monkeypatch, caplog):
     svc = client.app.state.tasks
     task_id = create(client)
@@ -251,6 +255,7 @@ def test_f1_unavailable_probe(client, monkeypatch):
 
 
 @pytest.mark.parametrize("method", ["start", "close"])
+@pytest.mark.usefixtures("simulated_executor")
 def test_f3_delayed_confirmation(client, monkeypatch, method):
     svc = client.app.state.tasks
     task_id = create(client)
@@ -296,6 +301,7 @@ def test_f2_delete_failure(running, monkeypatch, fault):
     svc.delete(rt.task_id)
 
 
+@pytest.mark.usefixtures("simulated_executor")
 def test_f4_completion_wins(running, monkeypatch):
     svc, rt = running
 
