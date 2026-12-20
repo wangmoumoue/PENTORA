@@ -1,4 +1,6 @@
-"""资产清单的业务入口。每次调用使用独立的事务。"""
+"""资产清单的业务入口。单条登记可复用调用方事务。"""
+
+from contextlib import nullcontext
 
 from psycopg import errors
 from pydantic import ValidationError, validate_call
@@ -79,10 +81,10 @@ class AssetService:
 
     @validate_call
     def ingest(self, asset: AssetWrite, *, task_id: PositiveID | None = None,
-               task_company_id: PositiveID | None = None):
+               task_company_id: PositiveID | None = None, conn=None):
         """单条内部登记，返回主资产行，失败时回滚整个操作。"""
         try:
-            with self.db.connect() as conn:
+            with self.db.connect() if conn is None else nullcontext(conn) as conn:
                 return AssetStore.ingest(conn, asset, task_id=task_id, task_company_id=task_company_id)
         except ITEM_ERRORS:
             raise InvalidAssetRequest("invalid asset or reference") from None

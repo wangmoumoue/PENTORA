@@ -1,11 +1,14 @@
 """Finding lifecycle, evidence bindings and retests."""
 
+from contextlib import nullcontext
+from uuid import uuid4
+
 from psycopg.types.json import Jsonb
 
 from ..tasks.access import require_task
 from ..tasks.lifecycle import Conflict
 from ..graphs.exploration.service import ExplorationService
-from .models import FindingEvidenceWrite, FindingRetestWrite, FindingUpdate, FindingWrite
+from .models import EvidenceWrite, FindingEvidenceWrite, FindingRetestWrite, FindingUpdate, FindingWrite
 
 FINDING_COLUMNS = (
     "id", "task_id", "node_id", "vulnclass", "name", "severity", "summary",
@@ -28,20 +31,21 @@ class FindingService:
             raise LookupError("finding not found")
         return row
 
-    def create(self, task_id, body: FindingWrite):
+    def create(self, task_id, body: FindingWrite, *, conn=None, synthetic=False):
         asset_ids = sorted(set(body.asset_ids))
-        with self.database.connect() as conn:
+        with self.database.connect() if conn is None else nullcontext(conn) as conn:
             require_task(conn, task_id, writable=True)
             finding = conn.execute(
                 """
                 INSERT INTO findings (
                     task_id, node_id, vulnclass, name, severity, summary, evidence,
                     worker, asset_ids, status, confidence, trigger, verification_status
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'manual', %s, 'unconfirmed', %s, %s, 'unverified')
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'unconfirmed', %s, %s, 'unverified')
                 RETURNING *
                 """, (
                     task_id, None, body.vulnclass, body.name, body.severity,
-                    body.summary, body.evidence, Jsonb(asset_ids), body.confidence, body.trigger,
+                    body.summary, body.evidence, "mock" if synthetic else "manual",
+                    Jsonb(asset_ids), body.confidence, body.trigger,
                 ),
             ).fetchone()
             finding["node_id"] = self.exploration.sync_finding_in(conn, task_id, finding["id"])
@@ -122,8 +126,29 @@ class FindingService:
             status=status, verification_status=verification, verification_note=reason,
         ))
 
-    def bind_evidence(self, task_id, finding_id, body: FindingEvidenceWrite):
-        with self.database.connect() as conn:
+    def import_evidence(self, task_id, body: EvidenceWrite, *, conn=None):
+        snapshot_id = uuid4().hex
+        with self.database.connect() if conn is None else nullcontext(conn) as conn:
+            require_task(conn, task_id, writable=True)
+            row = conn.execute(
+                """
+                INSERT INTO traffic_evidence_snapshots (
+                    id, source_traffic_id, captured_at, url, method, status, content_type,
+                    req_head, resp_head, req_hash, resp_hash, req_len, resp_len
+                ) VALUES (
+                    %(id)s, %(source_traffic_id)s, %(captured_at)s, %(url)s, %(method)s, %(status)s,
+                    %(content_type)s, %(req_head)s, %(resp_head)s, %(req_hash)s, %(resp_hash)s, %(req_len)s, %(resp_len)s
+                ) RETURNING *
+                """, {**body.model_dump(), "id": snapshot_id},
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO task_evidence_snapshots (task_id, snapshot_id) VALUES (%s, %s)",
+                (task_id, snapshot_id),
+            )
+        return row
+
+    def bind_evidence(self, task_id, finding_id, body: FindingEvidenceWrite, *, conn=None):
+        with self.database.connect() if conn is None else nullcontext(conn) as conn:
             require_task(conn, task_id, writable=True)
             self._finding(conn, task_id, finding_id, lock=True)
             snapshot = conn.execute(

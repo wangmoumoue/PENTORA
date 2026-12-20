@@ -1,37 +1,18 @@
 """Task-scoped evidence import and review API."""
 
 from typing import Annotated, Literal
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import Field
 
-from pentora.server.api import DB, MAX_ID, Cursor, PageSize, ResourceID, require_json
-from pentora.graphs.common import Description, Label, RequestBody
+from pentora.findings.models import EvidenceWrite, SnapshotID
+from pentora.server.findings import Service
+from pentora.server.api import DB, Cursor, PageSize, ResourceID, require_json
+from pentora.graphs.common import Description, RequestBody
 from pentora.tasks.access import require_task
 
 router = APIRouter(prefix="/api", tags=["Evidence"])
 JSON = [Depends(require_json)]
-
-Nonnegative = Annotated[int, Field(strict=True, ge=0, le=MAX_ID)]
-Digest = Annotated[str, Field(pattern=r"^[a-fA-F0-9]{64}$")]
-SnapshotID = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
-EvidenceURL = Annotated[str, Field(min_length=1, max_length=2000, pattern=r"^https?://[^\s\x00]+$")]
-
-
-class EvidenceWrite(RequestBody):
-    source_traffic_id: Label
-    captured_at: Nonnegative
-    url: EvidenceURL
-    method: Literal["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"]
-    status: Annotated[int, Field(strict=True, ge=100, le=599)]
-    content_type: Description = ""
-    req_head: Description = ""
-    resp_head: Description = ""
-    req_hash: Digest
-    resp_hash: Digest
-    req_len: Nonnegative
-    resp_len: Nonnegative
 
 
 class EvidenceReview(RequestBody):
@@ -40,26 +21,8 @@ class EvidenceReview(RequestBody):
 
 
 @router.post("/tasks/{task_id}/evidence", status_code=201, dependencies=JSON)
-def import_evidence(task_id: ResourceID, body: EvidenceWrite, db: DB):
-    snapshot_id = uuid4().hex
-    with db.connect() as conn:
-        require_task(conn, task_id)
-        row = conn.execute(
-            """
-            INSERT INTO traffic_evidence_snapshots (
-                id, source_traffic_id, captured_at, url, method, status, content_type,
-                req_head, resp_head, req_hash, resp_hash, req_len, resp_len
-            ) VALUES (
-                %(id)s, %(source_traffic_id)s, %(captured_at)s, %(url)s, %(method)s, %(status)s,
-                %(content_type)s, %(req_head)s, %(resp_head)s, %(req_hash)s, %(resp_hash)s, %(req_len)s, %(resp_len)s
-            ) RETURNING *
-            """, {**body.model_dump(), "id": snapshot_id},
-        ).fetchone()
-        conn.execute(
-            "INSERT INTO task_evidence_snapshots (task_id, snapshot_id) VALUES (%s, %s)",
-            (task_id, snapshot_id),
-        )
-    return row
+def import_evidence(task_id: ResourceID, body: EvidenceWrite, service: Service):
+    return service.import_evidence(task_id, body)
 
 
 @router.get("/tasks/{task_id}/evidence")

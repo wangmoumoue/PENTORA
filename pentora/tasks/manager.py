@@ -94,6 +94,9 @@ class TaskManager:
                         continue
                     with self.command(internal=True):
                         if self.get(rt.task_id) is rt:
+                            # 等待控制锁期间，人工停止可能已被受理，避免重复停止和误计重试。
+                            if rt.handle and rt.handle.is_alive() and rt.control.stop_pending:
+                                continue
                             callback(rt)
                             rt.retries = 0
                 except _Busy:

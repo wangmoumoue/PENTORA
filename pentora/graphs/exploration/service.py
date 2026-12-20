@@ -1,6 +1,6 @@
 """任务内的探索操作。带 _in 的方法沿用上层事务。"""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Annotated, Literal
 
 from pydantic import Field, validate_call
@@ -85,8 +85,8 @@ class ExplorationService:
             yield conn
 
     @contextmanager
-    def _write(self, task_id):
-        with self.db.connect() as conn:
+    def _write(self, task_id, conn=None):
+        with self.db.connect() if conn is None else nullcontext(conn) as conn:
             task = require_task(conn, task_id, writable=True)
             yield conn, task["exploration_id"]
 
@@ -131,10 +131,10 @@ class ExplorationService:
         return row
 
     @validate_call
-    def create_node(self, task_id: PositiveID, body: NodeWrite):
+    def create_node(self, task_id: PositiveID, body: NodeWrite, *, conn=None):
         if body.state == "origin" or body.kind == "finding":
             raise InvalidConfiguration("use the task or finding creation API")
-        with self._write(task_id) as (conn, exp):
+        with self._write(task_id, conn) as (conn, exp):
             return self._insert(conn, exp, body)
 
     def _insert(self, conn, exp, body):
@@ -165,8 +165,8 @@ class ExplorationService:
         return node_record(current)
 
     @validate_call
-    def update_node(self, task_id: PositiveID, node_id: PositiveID, body: NodePatch):
-        with self._write(task_id) as (conn, exp):
+    def update_node(self, task_id: PositiveID, node_id: PositiveID, body: NodePatch, *, conn=None):
+        with self._write(task_id, conn) as (conn, exp):
             return self._patch(conn, self._editable(conn, exp, node_id), body)
 
     def _delete(self, task_id, node_id, *, goal=False):
@@ -304,8 +304,8 @@ class ExplorationService:
             return self.store.list_edges(conn, exp, offset, limit)
 
     @validate_call
-    def add_edge(self, task_id: PositiveID, body: EdgeWrite):
-        with self._write(task_id) as (conn, exp):
+    def add_edge(self, task_id: PositiveID, body: EdgeWrite, *, conn=None):
+        with self._write(task_id, conn) as (conn, exp):
             return self.store.add_edge(conn, exp, body)
 
     @validate_call
@@ -376,7 +376,8 @@ class ExplorationService:
         )}
         payload.update(summary=row["name"], detail=row["summary"])
         if row["node_id"] is None:
-            node = self.store.insert_node(conn, exp, "finding", state, payload, origin="manual")
+            origin = "mock" if row["worker"] == "mock" else "manual"
+            node = self.store.insert_node(conn, exp, "finding", state, payload, origin=origin)
             self.store.bind_finding(conn, finding_id, node["id"])
         else:
             node = self.store.node(conn, exp, row["node_id"], lock=True)

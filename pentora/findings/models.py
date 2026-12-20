@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
-from ..graphs.common import Description, Label, PositiveID, RequestBody
+from ..graphs.common import Description, Label, MAX_ID, PositiveID, RequestBody
 
 FindingStatus = Literal[
     "pending", "in_progress", "unconfirmed", "confirmed", "resolved", "fixed",
@@ -15,6 +15,26 @@ VerificationStatus = Literal[
 ]
 Severity = Literal["", "low", "medium", "high", "critical"]
 SnapshotID = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
+
+
+Nonnegative = Annotated[int, Field(strict=True, ge=0, le=MAX_ID)]
+Digest = Annotated[str, Field(pattern=r"^[a-fA-F0-9]{64}$")]
+EvidenceURL = Annotated[str, Field(min_length=1, max_length=2000, pattern=r"^https?://[^\s\x00]+$")]
+
+
+class EvidenceWrite(RequestBody):
+    source_traffic_id: Label
+    captured_at: Nonnegative
+    url: EvidenceURL
+    method: Literal["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"]
+    status: Annotated[int, Field(strict=True, ge=100, le=599)]
+    content_type: Description = ""
+    req_head: Description = ""
+    resp_head: Description = ""
+    req_hash: Digest
+    resp_hash: Digest
+    req_len: Nonnegative
+    resp_len: Nonnegative
 
 
 class FindingWrite(RequestBody):

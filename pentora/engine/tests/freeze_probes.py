@@ -556,3 +556,52 @@ def test_control_unknown_retains_operation(database_dsn, monkeypatch):
         assert run.gate.is_set() and not rt.last_error
         svc.control(tid, "stop", "test")
 
+
+
+def test_stop_accepted_while_observer_waits_for_gate(database_dsn, monkeypatch):
+    """观察线程已完成锁外检查，此时人工停止先拿到控制锁。"""
+    from contextlib import contextmanager
+    from threading import current_thread
+
+    worker = MockWorkerAgent(block=True, slow_cancel=True)
+    with application(database_dsn, scenario(worker=worker)) as (client, svc, engine):
+        tid = create(client)
+        svc.control(tid, "start")
+        rt = svc.manager.active_runtime
+        command = svc.manager.command
+        waiting, proceed, observed = Event(), Event(), Event()
+
+        @contextmanager
+        def intercepted(*, internal=False):
+            observer = current_thread() is rt.observer
+            if observer:
+                waiting.set()
+                assert proceed.wait(4)
+            try:
+                with command(internal=internal):
+                    yield
+            finally:
+                if observer:
+                    observed.set()
+
+        monkeypatch.setattr(svc.manager, "command", intercepted)
+        calls = []
+        stop = rt.control.stop
+
+        def count_stop():
+            calls.append(rt.run_id)
+            return stop()
+
+        monkeypatch.setattr(rt.control, "stop", count_stop)
+        try:
+            assert worker.entered.wait(2) and waiting.wait(2)
+            with pytest.raises(ExecutionError):
+                svc.control(tid, "stop", "operator")
+            assert rt.control.stop_pending and rt.handle.is_alive()
+            proceed.set()
+            assert observed.wait(3)
+            assert calls == [rt.run_id]
+        finally:
+            proceed.set()
+            worker.unblock()
+        settled(svc, tid, "stopped")

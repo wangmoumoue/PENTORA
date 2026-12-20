@@ -48,6 +48,19 @@ class TaskService:
             self.repo.audit(conn, task, "create")
             return task
 
+    @contextmanager
+    def run_transaction(self, task_id, run_id):
+        """仅允许当前运行写回，持锁期间不等待引擎或其他外部操作。"""
+        with self.repo.transaction() as conn:
+            task = self.repo.get(conn, task_id, lock=True)
+            if task.status != S.RUNNING or task.run_id != run_id:
+                raise Conflict("inactive run")
+            original = self._current(task).config
+            current = self._config(conn, task)
+            if not set(original.scope) <= set(current.scope) or original.constraints != current.constraints:
+                raise UnauthorizedScope("run authorization changed")
+            yield conn, original
+
     # 按任务编号分页查询，可按任务状态筛选。
     def list(self, after_id, limit, status):
         with self.repo.transaction() as conn:

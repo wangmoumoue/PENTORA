@@ -48,6 +48,10 @@ class MockWorkerAgent:
         self.active = self.peak = 0
         self.seen = []
 
+    async def process(self, work_id):
+        document = ({"id": work_id}, {"id": None})
+        return CheckResult(work_id, sum(row["id"] is not None for row in document))
+
     async def check(self, work_id):
         self.loop = asyncio.get_running_loop()
         self.seen.append(work_id)
@@ -59,8 +63,7 @@ class MockWorkerAgent:
             await self.release.wait()
             if self.fail:
                 raise RuntimeError("PRIVATE_CHECK")
-            document = ({"id": work_id}, {"id": None})
-            return CheckResult(work_id, sum(row["id"] is not None for row in document))
+            return await self.process(work_id)
         except asyncio.CancelledError:
             self.cancelled.set()
             if self.slow_cancel:
