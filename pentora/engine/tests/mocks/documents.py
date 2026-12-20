@@ -2,24 +2,44 @@
 
 import asyncio
 from contextlib import contextmanager
+from dataclasses import dataclass
 from hashlib import sha256
+from types import MappingProxyType
 from threading import Event
 
 from pentora.engine import CheckResult, Components
 from pentora.findings.models import EvidenceWrite, FindingEvidenceWrite, FindingWrite
 from pentora.graphs.asset.models import AssetWrite
 from pentora.graphs.exploration.models import EdgeWrite, NodePatch, NodeWrite
-from pentora.tasks.lifecycle import UnauthorizedScope
+from pentora.tasks.lifecycle import Conflict, UnauthorizedScope
 from . import MockGoalsAgent, MockPlannerAgent, MockWorkerAgent
 
 HOST = "docs.example.org"
 DOCUMENTS = (("sample-a", "title=示例甲"), ("sample-b", "title="))
 
 
-def document_scenario(task_id, run_id, graph, assets, tasks, findings, *, wait=False, block=False):
+@dataclass(frozen=True)
+class Document:
+    name: str
+    content: str
+    goal_id: int
+
+
+@dataclass(frozen=True)
+class GoalRef:
+    task_id: int
+    run_id: int
+    exploration_id: int
+    node_id: int
+    text: str
+
+
+def document_scenario(task_id, run_id, graph, assets, tasks, findings, *, wait=False, block=False,
+                      third=False, checkpoint=None):
     """每次运行独立构造。装配时不读写任务，也不启动工作。"""
     trace = dict(source="mock", task_id=task_id, run_id=run_id)
-    work = {}
+    samples = DOCUMENTS + (("sample-c", "title=示例丙"),) if third else DOCUMENTS
+    work = MappingProxyType({})
     cancelled = Event()
 
     async def persist(write, *args):
@@ -48,32 +68,68 @@ def document_scenario(task_id, run_id, graph, assets, tasks, findings, *, wait=F
         graph.add_edge(task_id, EdgeWrite(src_id=src, dst_id=dst, rel=rel), conn=conn)
 
     class Goals(MockGoalsAgent):
+        _started = False
+        _ref = None
+
+        @property
+        def reference(self):
+            if self._ref is None:
+                raise Conflict("goal not committed")
+            return self._ref
+
+        @property
+        def goal_id(self):
+            return self.reference.node_id
+
         def save(self, text):
             with transaction() as conn:
-                return node(conn, "goal", "open", {"text": text})
+                row = graph.create_node(task_id, NodeWrite(
+                    kind="goal", state="open", origin="mock", payload=dict(trace, text=text),
+                ), conn=conn)
+                return GoalRef(task_id, run_id, row["exploration_id"], row["id"], text)
 
         async def goals(self):
+            if self._ref is not None:
+                return (self._ref.text,)
+            if self._started:
+                raise Conflict("initialization already attempted")
+            self._started = True
             texts = await super().goals()
-            self.goal_id = await persist(self.save, texts[0])
-            return texts
+            if len(texts) != 1 or not texts[0].strip():
+                raise ValueError("one synthetic goal required")
+            self._ref = await persist(self.save, texts[0].strip())
+            return (self._ref.text,)
 
     goals_agent = Goals()
 
     class Planner(MockPlannerAgent):
-        def save(self):
+        _started = False
+
+        @property
+        def published(self):
+            return work
+
+        def save(self, goal):
             batch = {}
             with transaction() as conn:
-                for name, content in DOCUMENTS:
-                    data = dict(document=name, goal_id=goals_agent.goal_id)
+                for name, content in samples:
+                    data = dict(document=name, goal_id=goal.node_id)
                     intent = node(conn, "intent", "open", data)
-                    edge(conn, goals_agent.goal_id, intent, "spawns")
-                    batch[intent] = (data, content)
-            return batch
+                    edge(conn, goal.node_id, intent, "spawns")
+                    batch[intent] = Document(name, content, goal.node_id)
+            return MappingProxyType(batch)
 
         async def plan(self, event, goals):
+            nonlocal work
+            goal = goals_agent.reference
+            if type(event.run_id) is not int or event.run_id != run_id or goals != (goal.text,):
+                raise Conflict("wrong run or goal")
+            if self._started or event.kind != ("wake" if self.events else "start"):
+                raise Conflict("unexpected planning event")
             if await super().plan(event, goals) is None:
                 return None
-            work.update(await persist(self.save))
+            self._started = True
+            work = await persist(self.save, goal)
             return tuple(work)
 
     def candidate(conn, intent, fact, asset, name, content):
@@ -97,7 +153,9 @@ def document_scenario(task_id, run_id, graph, assets, tasks, findings, *, wait=F
 
     class Worker(MockWorkerAgent):
         def save(self, intent):
-            data, content = work[intent]
+            sample = work[intent]
+            data = dict(document=sample.name, goal_id=sample.goal_id)
+            content = sample.content
             present = bool(content.removeprefix("title=").strip())
             with transaction() as conn:
                 graph.update_node(task_id, intent, NodePatch(state="running"), conn=conn)
@@ -114,6 +172,14 @@ def document_scenario(task_id, run_id, graph, assets, tasks, findings, *, wait=F
             return CheckResult(intent, 1)
 
         async def process(self, work_id):
-            return await persist(self.save, work_id)
+            if type(work_id) is not int or work_id not in work:
+                raise Conflict("unpublished document")
+            # 两个同步点均在事务外，允许独立观察准入、提交和回执。
+            if checkpoint:
+                await checkpoint("entered", work_id, work[work_id])
+            result = await persist(self.save, work_id)
+            if checkpoint:
+                await checkpoint("committed", work_id, work[work_id])
+            return result
 
     return Components(goals_agent, Planner(wait=wait), Worker(block=block))
