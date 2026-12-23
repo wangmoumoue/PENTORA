@@ -278,7 +278,7 @@ EngineRuntime 关闭新工作入口，设置结束信号，取消仍在等待的
 
 当前流程可以验证从创建任务到释放运行名额的单批次业务闭环。它只处理预定义的本地合成文档，不会根据事实自主规划下一批工作，不自动判断目标达成，也不代替人工复核。
 
-- [PENTORA Agent 详细架构设计](../pentora/agent/docs/PENTORA%20Agent%20详细架构设计.md)
-- [PENTORA MockAgent 2.0 实现与验收报告](../pentora/agent/docs/PENTORA%20MockAgent%202.0%20实现与验收报告.md)
+- [PENTORA Agent 详细架构设计](../pentora/agent/docs/architecture/PENTORA%20Agent%20详细架构设计.md)
+- [PENTORA MockAgent 2.0 实现与验收报告](../pentora/agent/docs/mock/PENTORA%20MockAgent%202.0%20实现与验收报告.md)
 - [PENTORA 模拟执行现状与联合调用链](PENTORA模拟执行现状与联合调用链.md)
 - [数据库表与字段说明](数据库表.md)

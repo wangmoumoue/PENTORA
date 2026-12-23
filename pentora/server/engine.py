@@ -64,6 +64,18 @@ class EngineControl:
             # 在任务结算事务内附加真实计数，不写人工 note 或原始文档。
             self.summary = {"source": "mock", "completed": result.completed,
                             "records": result.records, "error": result.error}
+            from pentora.agent.goals import GoalsAgent
+            goals = self.agents.goals
+            if isinstance(goals, GoalsAgent):
+                self.summary.update(goals_source=goals.source, downstream_source="mock",
+                                    goals_error=goals.error, goals_phase=goals.phase)
+                if self.agents.multi_round:
+                    planner = self.agents.planner.planner
+                    self.summary.update(planner_source=planner.source, worker_source="mock",
+                                        planner_rounds=planner.rounds, planner_error=planner.error,
+                                        downstream_source="mixed" if planner.source != "mock" else "mock")
+                if goals.source != "mock" or self.summary.get("planner_source", "mock") != "mock":
+                    self.summary["source"] = "mixed"
         return TaskStatus(result.state)
 
     def close(self):
@@ -73,12 +85,17 @@ class EngineControl:
             self.engine.release(self.run_id)
 
 
-def assemble_engine(database, exploration, repository, config=None, agent_factory=None):
+def assemble_engine(database, exploration, repository, config=None, agent_factory=None, *,
+                    goals_factory=None, tasks=None):
     engine = Engine(exploration, AssetService(database), config)
 
     def runtime_factory(task_id, exploration_id, run_id, runtime_config):
         agents = None
-        if agent_factory:
+        if goals_factory:
+            agents = goals_factory(task_id=task_id, run_id=run_id, exploration_id=exploration_id,
+                                    config=runtime_config, tasks=tasks(), graph=exploration,
+                                    assets=engine.asset_service)
+        elif agent_factory:
             agents = agent_factory(task_id, run_id, engine.exploration_service, engine.asset_service)
 
         def authorize():
@@ -96,3 +113,61 @@ def assemble_engine(database, exploration, repository, config=None, agent_factor
                            max_workers=engine.config.workers)
 
     return engine, TaskManager(runtime_factory)
+
+
+class _VerifiedPlanner:
+    """首次交接和每次唤醒都重新核实节点编号、状态、内容和边。"""
+
+    def __init__(self, goals, planner):
+        self.goals, self.planner = goals, planner
+
+    async def plan(self, event, goals):
+        if event.run_id != self.goals.run_id or await self.goals.goals() != goals:
+            raise RuntimeError("stale goal references")
+        return await self.planner.plan(event, goals)
+
+
+def document_goals_factory(case, *, source, provider_factory, downstream, mock_document=None):
+    """显式注入已审核合成输入和固定下游组件，不加载任何默认模型或测试夹具。"""
+    from pentora.agent.goals import GoalsAgent
+    from pentora.engine import Components
+
+    def build(**runtime):
+        goals = GoalsAgent(**runtime, case=case, source=source, provider_factory=provider_factory,
+                           mock_document=mock_document)
+        planner, worker = downstream(goals)
+        return Components(goals, _VerifiedPlanner(goals, planner), worker)
+    return build
+
+
+def approved_openai_provider(*, endpoint, model, key_file):
+    """只允许显式批准的模型及地址，数据库不提供凭据或可自由切换的目的地。"""
+    from pathlib import Path
+
+    from pentora.agent.goals import GoalError
+    from pentora.llm import OpenAIProvider, ProviderConfig
+
+    def create(profile, request_id):
+        if (not profile or profile["format"] != "openai" or profile["model"] != model
+                or not endpoint or profile["base_url"] != endpoint):
+            raise GoalError("model_configuration")
+        try:
+            key = Path(key_file).read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            raise GoalError("model_configuration") from None
+        return OpenAIProvider(ProviderConfig(model, profile_id=profile["id"]), base_url=endpoint, api_key=key)
+    return create
+
+
+def document_planner_factory(case, catalog, *, goals_source, goals_provider, planner_source, planner_provider):
+    """仅显式装配预审样本，不读取默认密钥，不加载测试模块。"""
+    from pentora.agent.goals import GoalsAgent
+    from pentora.agent.planner import MockDocumentWorker, PlannerAgent
+    from pentora.engine import Components
+
+    def build(**runtime):
+        goals = GoalsAgent(**runtime, case=case, source=goals_source, provider_factory=goals_provider)
+        planner = PlannerAgent(goals, catalog, source=planner_source, provider_factory=planner_provider)
+        return Components(goals, _VerifiedPlanner(goals, planner), MockDocumentWorker(goals, catalog),
+                          multi_round=True)
+    return build

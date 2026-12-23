@@ -18,7 +18,7 @@
 | [pentora/engine/tests/mocks/documents.py:15-68](../../engine/tests/mocks/documents.py#L15-L68)、[pentora/tasks/service.py:51-62](../../tasks/service.py#L51-L62) | 现有文档夹具按运行创建，使用本地样本、独立运行事务和业务服务 | 新夹具可复用输入，禁止在模型等待期间占用任务行锁 |
 | [pentora/engine/tests/mocks/main.py:45-73](../../engine/tests/mocks/main.py#L45-L73) | MockMainAgent 归测试应用循环所有，按允许的任务范围只读受理 | Main 不进入 Components，不与运行线程共享 asyncio 对象 |
 
-[Agent 详细架构设计](../../agent/docs/PENTORA%20Agent%20详细架构设计.md) 第 3 至 6 节将目标、批次、工作和用户回合分开。本设计沿用这个分工。一次模型响应仅回答单次请求，不能直接作为批次完成、目标达成、人工复核或授权扩大依据。
+[Agent 详细架构设计](../../agent/docs/architecture/PENTORA%20Agent%20详细架构设计.md) 第 3 至 6 节将目标、批次、工作和用户回合分开。本设计沿用这个分工。一次模型响应仅回答单次请求，不能直接作为批次完成、目标达成、人工复核或授权扩大依据。
 
 ## 2. 调用边界与源码
 

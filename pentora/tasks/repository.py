@@ -53,6 +53,24 @@ class TaskRepository:
         )
         return [entity(row) for row in rows]
 
+    def goal_inputs(self, conn, task):
+        # 与任务行锁配合，禁止在本次核验及提交间撤销已读取的批准条目。
+        rows = conn.execute(
+            "SELECT company_id FROM task_scope WHERE task_id=%s ORDER BY id FOR SHARE",
+            (task.id,),
+        ).fetchall()
+        companies = {r["company_id"] for r in rows if r["company_id"]} | {task.company_id}
+        if companies - {None}:
+            conn.execute("SELECT id FROM company_scope WHERE company_id=ANY(%s) ORDER BY id FOR SHARE",
+                         (sorted(companies - {None}),)).fetchall()
+        conn.execute("SELECT id FROM task_constraints WHERE exploration_id=%s ORDER BY id FOR SHARE",
+                     (task.exploration_id,)).fetchall()
+        if task.llm_profile_id is not None:
+            return conn.execute(
+                "SELECT id, format, model, base_url, updated_at FROM llm_profiles WHERE id=%s FOR SHARE",
+                (task.llm_profile_id,),
+            ).fetchone()
+
     # 如果指定了模型配置，检查该配置是否存在。
     def validate_profile(self, conn, profile_id):
         if profile_id is not None and not conn.execute(

@@ -130,6 +130,29 @@ class ExplorationStore:
     def delete_node(self, conn, node_id):
         conn.execute("DELETE FROM exploration_nodes WHERE id=%s", (node_id,))
 
+    def goal_batch(self, conn, exp):
+        # 任务行已独占，顺序读取根、目标和内部活动。多取一行用于拒绝异常历史。
+        roots = conn.execute(
+            """SELECT id FROM exploration_nodes WHERE exploration_id=%s AND kind='fact'
+               AND state='origin' ORDER BY id LIMIT 2 FOR SHARE""", (exp,),
+        ).fetchall()
+        goals = conn.execute(
+            """SELECT id,state,origin,content_version,payload FROM exploration_nodes
+               WHERE exploration_id=%s AND kind='goal' ORDER BY id LIMIT 9 FOR SHARE""", (exp,),
+        ).fetchall()
+        receipts = conn.execute(
+            """SELECT metadata FROM activity WHERE exploration_id=%s AND kind='goals_initialized'
+               ORDER BY id LIMIT 2""", (exp,),
+        ).fetchall()
+        return roots, goals, receipts
+
+    def spawned_goals(self, conn, exp, root, ids):
+        rows = conn.execute(
+            """SELECT dst_id FROM exploration_edges WHERE exploration_id=%s AND src_id=%s
+               AND rel='spawns' AND dst_id=ANY(%s) ORDER BY dst_id FOR SHARE""", (exp, root, ids),
+        )
+        return [r["dst_id"] for r in rows]
+
     def spawn_goal(self, conn, exp, goal_id):
         conn.execute(
             """INSERT INTO exploration_edges (exploration_id, src_id, rel, dst_id)
@@ -473,3 +496,40 @@ class ExplorationStore:
                WHERE t.task_id=%s AND b.finding_id=%s AND b.id=%s
                FOR KEY SHARE OF b, t""", (task_id, finding_id, binding_id),
         ).fetchone(), "evidence binding")
+
+    def managed_document(self, conn, exp, ids):
+        return conn.execute(
+            """SELECT 1 FROM activity WHERE exploration_id=%s AND node_id=ANY(%s::bigint[])
+               AND kind IN ('document_published','document_result') LIMIT 1""", (exp, ids)
+        ).fetchone() is not None
+
+    def planning_rows(self, conn, exp):
+        # 当前任务行已锁定。受控样本最多三个工作，超限交业务层拒绝。
+        logs = conn.execute(
+            """SELECT id,kind,node_id,metadata FROM activity WHERE exploration_id=%s
+               AND kind IN ('document_plan','document_published','document_result','document_marker')
+               ORDER BY id LIMIT 65""", (exp,)).fetchall()
+        progress = conn.execute("SELECT * FROM planner_progress WHERE exploration_id=%s FOR UPDATE",
+                                (exp,)).fetchone()
+        nodes = conn.execute(
+            """SELECT id,kind,state,origin,payload,content_version FROM exploration_nodes
+               WHERE exploration_id=%s AND kind IN ('intent','fact') AND state!='origin'
+               ORDER BY id LIMIT 7 FOR SHARE""", (exp,)).fetchall()
+        ids = [n["id"] for n in nodes]
+        edges = conn.execute(
+            """SELECT src_id,rel,dst_id FROM exploration_edges WHERE exploration_id=%s
+               AND (src_id=ANY(%s::bigint[]) OR dst_id=ANY(%s::bigint[])) LIMIT 16""",
+            (exp, ids, ids)).fetchall()
+        return logs, progress, nodes, {(e["src_id"], e["rel"], e["dst_id"]) for e in edges}
+
+    def save_progress(self, conn, exp, meta):
+        if meta["kind"] == "finish":
+            conn.execute("DELETE FROM planner_progress WHERE exploration_id=%s", (exp,))
+            return
+        conn.execute(
+            """INSERT INTO planner_progress(exploration_id,state,reason,fingerprint,failures,next_check_at)
+               VALUES (%s,%s,%s,%s,%s,%s)
+               ON CONFLICT(exploration_id) DO UPDATE SET state=excluded.state, reason=excluded.reason,
+               fingerprint=excluded.fingerprint, failures=excluded.failures,
+               next_check_at=excluded.next_check_at, updated_at=now()""",
+            (exp, meta["state"], meta["reason"], meta["fingerprint"], meta["failures"], meta["next"]))

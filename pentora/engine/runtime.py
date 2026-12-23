@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from threading import Event, Thread
 from time import monotonic
 
-from .models import CheckResult, Components, EngineConfig, EngineEvent, EngineResult
+from .models import AuthorizationRevoked, CheckResult, Components, EngineConfig, EngineEvent, EngineResult, PlanDecision
 
 
 @dataclass
@@ -125,6 +125,9 @@ class EngineRuntime:
                 self.finish("timeout")
                 return
             self.timeout_handle = self.loop.call_later(remaining, self.finish, "timeout")
+        if self.committed and self.agents and self.agents.multi_round and self.waiting_for_wake:
+            if self.event_queue.empty():
+                self.event_queue.put_nowait(EngineEvent(self.run_id, "wake"))
         if not self.committed:
             self.event_queue.put_nowait(EngineEvent(self.run_id, "start"))
             self.committed = True
@@ -198,6 +201,8 @@ class EngineRuntime:
             await self.ending.wait()
             return
         goals = None
+        published = set()
+        last_round = last_receipt = 0
         while not self.ending.is_set():
             event = await self.event_queue.get()
             self.waiting_for_wake = False
@@ -214,9 +219,46 @@ class EngineRuntime:
             try:
                 batch = await self.agents.planner.plan(event, goals)
                 self._check_end()
+            except AuthorizationRevoked:
+                self.error = "authorization_revoked"
+                self.finish("stopped")
+                return
             finally:
                 self.planning = False
                 self._check_pause()
+            if self.agents.multi_round:
+                if (not isinstance(batch, PlanDecision) or batch.run_id != self.run_id
+                        or batch.round_no < last_round or batch.round_no > last_round+1
+                        or (batch.round_no == last_round and (
+                            batch.receipt_id != last_receipt or batch.kind not in ("wait", "retry")))):
+                    raise ValueError("invalid planning receipt")
+                last_round, last_receipt = batch.round_no, batch.receipt_id
+                if batch.kind in ("wait", "retry"):
+                    self.waiting_for_wake = True
+                    # 超时与外部信号合并，只保留一个待消费事件。
+                    try:
+                        async with asyncio.timeout(batch.delay_seconds):
+                            event = await self.event_queue.get()
+                    except TimeoutError:
+                        event = EngineEvent(self.run_id, "recheck")
+                    self.waiting_for_wake = False
+                    if self.event_queue.empty():
+                        self.event_queue.put_nowait(event)
+                    continue
+                if batch.kind == "review":
+                    self.error = "planning_review"
+                    self.finish("failed")
+                    return
+                await self._admit(verify=True)
+                if batch.kind == "finish":
+                    if self.active_work or not self.jobs.empty():
+                        raise ValueError("unfinished work")
+                    self.finish("completed")
+                    return
+                if published.intersection(batch.work_ids):
+                    raise ValueError("duplicate batch")
+                published.update(batch.work_ids)
+                batch = batch.work_ids
             if batch is None:
                 self.waiting_for_wake = True
                 continue
@@ -227,6 +269,9 @@ class EngineRuntime:
             for work_id in batch:
                 self.jobs.put_nowait(work_id)
             await self.jobs.join()
+            if self.agents.multi_round:
+                self.event_queue.put_nowait(EngineEvent(self.run_id, "batch_finished"))
+                continue
             await self._admit()
             self.finish("completed")
             return
@@ -250,6 +295,10 @@ class EngineRuntime:
                     work.result = result
                     self.records += result.records
                     self.completed += 1
+            except AuthorizationRevoked:
+                self.error = "authorization_revoked"
+                self.finish("stopped")
+                return
             finally:
                 work.ended = True
                 del self.active_work[work_id]

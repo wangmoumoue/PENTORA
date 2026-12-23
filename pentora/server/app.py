@@ -34,7 +34,7 @@ from pentora.server.platform import router as platform_router
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None, *, engine_config=None, agent_factory=None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, engine_config=None, agent_factory=None, goals_factory=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         config = settings or Settings.load()
@@ -46,7 +46,11 @@ def create_app(settings: Settings | None = None, *, engine_config=None, agent_fa
         app.state.exploration = graph
         app.state.findings = FindingService(database, graph)
         repository = TaskRepository(database, graph)
-        engine, manager = assemble_engine(database, graph, repository, engine_config, agent_factory)
+        # 工厂到启动任务时才调用，此时应用唯一的任务服务已构造完成。
+        if agent_factory and goals_factory:
+            raise ValueError("conflicting agent factories")
+        engine, manager = assemble_engine(database, graph, repository, engine_config, agent_factory,
+                                          goals_factory=goals_factory, tasks=lambda: service)
         app.state.engine = engine
         app.state.assets = engine.asset_service
         service = TaskService(repository, manager)

@@ -22,7 +22,7 @@ class EngineConfig:
 @dataclass(frozen=True)
 class EngineEvent:
     run_id: int
-    kind: Literal["start", "wake"]
+    kind: Literal["start", "wake", "batch_finished", "recheck"]
     work_id: int | None = None
     at: float = field(default_factory=monotonic)
 
@@ -38,9 +38,37 @@ class GoalsAgent(Protocol):
     async def goals(self) -> tuple[str, ...]: ...
 
 
+@dataclass(frozen=True)
+class PlanDecision:
+    """正式模式只传业务回执与已核准的编号。"""
+    kind: Literal["dispatch", "wait", "retry", "review", "finish"]
+    run_id: int
+    round_no: int
+    receipt_id: int
+    work_ids: tuple[int, ...] = ()
+    delay_seconds: float = 0
+    reason_code: str = ""
+
+    def __post_init__(self):
+        if (self.kind not in ("dispatch", "wait", "retry", "review", "finish")
+                or not isinstance(self.work_ids, tuple)
+                or any(type(i) is not int or i <= 0 for i in
+                       (self.run_id, self.round_no, self.receipt_id, *self.work_ids))
+                or len(set(self.work_ids)) != len(self.work_ids)
+                or bool(self.work_ids) != (self.kind == "dispatch")
+                or type(self.delay_seconds) not in (int, float) or not isfinite(self.delay_seconds)
+                or self.delay_seconds < 0 or (self.delay_seconds > 0) != (self.kind in ("wait", "retry"))
+                or (self.kind == "review" and not self.reason_code)):
+            raise ValueError("invalid planning decision")
+
+
+class AuthorizationRevoked(Exception):
+    """业务事务在准入后确认原批准范围已失效。"""
+
+
 class PlannerAgent(Protocol):
-    async def plan(self, event: EngineEvent, goals: tuple[str, ...]) -> tuple[int, ...] | None:
-        """返回预设批次，空元组表示已完成，None 表示等待下一次通知。"""
+    async def plan(self, event: EngineEvent, goals: tuple[str, ...]) -> tuple[int, ...] | PlanDecision | None:
+        """多轮模式返回已确认决定。原协议的元组仍表示终批，None 表示等待。"""
         ...
 
 
@@ -53,6 +81,7 @@ class Components:
     goals: GoalsAgent
     planner: PlannerAgent
     worker: WorkerAgent
+    multi_round: bool = False
 
 
 @dataclass(frozen=True)

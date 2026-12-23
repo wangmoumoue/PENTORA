@@ -1,12 +1,13 @@
-"""每次显式受理最多调用一次借用的 Mock Provider。"""
+"""每次显式受理最多调用一次借用的 Provider。"""
 
 import asyncio
 from time import time_ns
+from types import MappingProxyType
 from uuid import uuid4
 
 from pydantic import ValidationError
 
-from pentora.llm import LLMError, LLMRequest, Message, TokenUsage
+from pentora.llm import LLMProvider, OpenAIProvider, LLMError, LLMRequest, Message, TokenUsage
 from pentora.llm.mock import MockLLMProvider
 
 from .context import ContextPolicy, build_context
@@ -15,6 +16,13 @@ from .mock_tool import Lookup, Permission, catalog, lookup
 from .models import CoreError, MockReceipt, SessionScope, ToolAudit, TurnInput, TurnRecord, TurnResult
 from .prompt import PromptTemplate
 from .transcript import TranscriptStore
+
+
+# 当前两种装配模式的能力白名单。以后接入新的会话工具时独立授权。
+_SESSION_MODES = MappingProxyType({
+    "mock": (MockLLMProvider, frozenset({"mock_tool", "mock_summary", "mock_store"})),
+    "openai": (OpenAIProvider, frozenset()),
+})
 
 
 async def _disk(operation, *args):
@@ -38,16 +46,26 @@ async def _disk(operation, *args):
 
 
 class AgentSession:
-    def __init__(self, scope: SessionScope, provider: MockLLMProvider, template: PromptTemplate, *,
+    def __init__(self, scope: SessionScope, provider: LLMProvider, template: PromptTemplate, *,
                  store: TranscriptStore | None = None, policy=ContextPolicy(), tools=(),
                  permission=None, max_turns_per_run=1):
-        if (type(provider) is not MockLLMProvider or not isinstance(scope, SessionScope)
+        # 按当前会话配置绑定来源。单独控制合成工具和文件能力，避免混用真实请求。
+        if not isinstance(scope, SessionScope) or scope.source not in _SESSION_MODES:
+            raise CoreError("invalid_session")
+        provider_type, capabilities = _SESSION_MODES[scope.source]
+        tools = tuple(tools)
+        if (type(provider) is not provider_type
                 or not isinstance(template, PromptTemplate) or not isinstance(policy, ContextPolicy)
                 or (store is not None and not isinstance(store, TranscriptStore))
                 or (scope.template_id, scope.template_version) != (template.template_id, template.version)
                 or type(max_turns_per_run) is not int or max_turns_per_run < 1
                 or (permission is not None and (not isinstance(permission, Permission)
                                                 or permission.scope != scope))):
+            raise CoreError("invalid_session")
+        self._mock_enabled = "mock_tool" in capabilities
+        if ((tools or permission) and not self._mock_enabled
+                or store and "mock_store" not in capabilities
+                or policy.mode == "mock_summary" and "mock_summary" not in capabilities):
             raise CoreError("invalid_session")
         self._scope = scope
         self._instance_id = uuid4().hex
@@ -156,6 +174,8 @@ class AgentSession:
             raise CoreError(self._state)
         if not isinstance(turn, TurnInput) or (turn.turn_id and self.scope.role != "main"):
             raise CoreError("invalid_input")
+        if turn.mock_call and not self._mock_enabled:
+            raise CoreError("tool_denied")
         key = turn.context.request_id
         if key in self._index:
             row = self._index[key]
@@ -165,7 +185,7 @@ class AgentSession:
             raise CoreError("turn_limit")
         config = self._provider.config
         base = dict(sequence=len(self._records)+1, request_id=key, turn_id=turn.turn_id,
-                    timestamp_ms=time_ns()//1_000_000, model=config.model, profile_id=config.profile_id,
+                    source=self.scope.source, timestamp_ms=time_ns()//1_000_000, model=config.model, profile_id=config.profile_id,
                     template_version=self.scope.template_version)
         if self._store:
             self._preflight(base, turn)
@@ -199,7 +219,8 @@ class AgentSession:
             attempted = True
             response = await self._provider.complete(request, turn.context)
             usage = response.usage
-            if response.source != "mock" or response.request_id != base["request_id"]:
+            if (response.source != self.scope.source or response.request_id != base["request_id"]
+                    or response.profile_id != base["profile_id"]):
                 raise CoreError("invalid_response")
             if response.finish_reason != "stop":
                 raise CoreError("truncated")

@@ -2,7 +2,7 @@
 
 **评审稿 v1.0 · 2026-12-20 · 本地合成文档场景**
 
-设计基线为 PENTORA 工作树 585543e、PostgreSQL 核心结构版本 33（[pentora/database.py:9-12](../../database.py#L9-L12)）。本文只定义架构与可观察契约。**已有**表示当前源码或现有测试中可定位的行为，**建议**表示 MockAgent 2.0 的开发目标，**延期**表示不在本阶段验收。字段表中的建议名称用于沟通数据含义，不要求每组字段都新建类。源码定位相对 PENTORA 项目根目录。
+设计基线为 PENTORA 工作树 585543e、PostgreSQL 核心结构版本 33（[pentora/database.py:9-12](../../../database.py#L9-L12)）。本文只定义架构与可观察契约。**已有**表示当前源码或现有测试中可定位的行为，**建议**表示 MockAgent 2.0 的开发目标，**延期**表示不在本阶段验收。字段表中的建议名称用于沟通数据含义，不要求每组字段都新建类。源码定位相对 PENTORA 项目根目录。
 
 ## 1. 设计决策
 
@@ -11,10 +11,10 @@
 | 参考依据 | 在 PENTORA 中的取舍 |
 |---|---|
 | [ARTEX 协作总览](ARTEX_Agent协作架构总览.md) | 保留组件与运行循环分离。沿用单应用一个 Engine、一个活动运行，不复制多任务登记与排队 |
-| [Goals 剖析](ARTEX_GoalsAgent源码剖析.md) | 将一次性初始化保留为现有 Python 协议。直接使用服务返回的目标 ID，避免按全图差集辨认新目标 |
-| [Planner 剖析](ARTEX_PlannerAgent源码剖析.md) | 区分等待、工作发布和目标判断。保留 Python 单批次返回契约，不把 ARTEX 的目标判断布尔值翻译为工作列表 |
-| [Worker 剖析](ARTEX_WorkerAgent源码剖析.md) | 共享只读依赖，执行状态归每次调用。仅由现有 Worker 协程进入，避免旁路突破并发上限 |
-| [Main 剖析](ARTEX_MainAgent源码剖析.md) | 保留按任务占用、按分段查看、按请求取消。回合与工作运行分别结束 |
+| [Goals 剖析](../goals/ARTEX_GoalsAgent源码剖析.md) | 将一次性初始化保留为现有 Python 协议。直接使用服务返回的目标 ID，避免按全图差集辨认新目标 |
+| [Planner 剖析](../planner/ARTEX_PlannerAgent源码剖析.md) | 区分等待、工作发布和目标判断。保留 Python 单批次返回契约，不把 ARTEX 的目标判断布尔值翻译为工作列表 |
+| [Worker 剖析](../worker/ARTEX_WorkerAgent源码剖析.md) | 共享只读依赖，执行状态归每次调用。仅由现有 Worker 协程进入，避免旁路突破并发上限 |
+| [Main 剖析](../main/ARTEX_MainAgent源码剖析.md) | 保留按任务占用、按分段查看、按请求取消。回合与工作运行分别结束 |
 | [PENTORA 适配建议](PENTORA_Agent架构适配建议.md) | 将角色约束落到现有对象、事务和可重复验证的同步点。控制请求只允许显式动作 |
 
 **验收时分别回答三个问题。** 批次是否处理完，看 Engine 回执和任务结算。业务目标是否达成，看探索和 Goal 的业务状态。候选项是否经过人工确认，看 Finding 的验证状态与复核依据。合成文档核对只能回答第一项。本文不设计真实模型、工具、外部访问、漏洞识别或自主规划。
@@ -47,15 +47,15 @@
 | **已有** 持久记录 | 由服务写入任务、运行、探索、节点、资产、发现和活动。保留到相应业务生命周期结束 | 记录存在不能证明协程仍活跃。数据库没有保存可直接恢复的 Python 实例 |
 | **建议** MainAgent | 本地测试应用显式创建一个，绑定独立的会话事件循环。每任务至多一个活动回合，应用退出时先关闭入口再等回合清理 | 不进入 Components，不占 Worker 配额，不接管任务生命周期 |
 
-源码依据为 [pentora/server/app.py:37-65](../../server/app.py#L37-L65)、[pentora/server/engine.py:10-24](../../server/engine.py#L10-L24)、[pentora/server/engine.py:76-98](../../server/engine.py#L76-L98)、[pentora/tasks/runtime.py:130-153](../../tasks/runtime.py#L130-L153)、[pentora/tasks/manager.py:41-55](../../tasks/manager.py#L41-L55)、[pentora/engine/engine.py:18-60](../../engine/engine.py#L18-L60)、[pentora/engine/runtime.py:11-94](../../engine/runtime.py#L11-L94)、[pentora/engine/runtime.py:234-260](../../engine/runtime.py#L234-L260)。
+源码依据为 [pentora/server/app.py:37-65](../../../server/app.py#L37-L65)、[pentora/server/engine.py:10-24](../../../server/engine.py#L10-L24)、[pentora/server/engine.py:76-98](../../../server/engine.py#L76-L98)、[pentora/tasks/runtime.py:130-153](../../../tasks/runtime.py#L130-L153)、[pentora/tasks/manager.py:41-55](../../../tasks/manager.py#L41-L55)、[pentora/engine/engine.py:18-60](../../../engine/engine.py#L18-L60)、[pentora/engine/runtime.py:11-94](../../../engine/runtime.py#L11-L94)、[pentora/engine/runtime.py:234-260](../../../engine/runtime.py#L234-L260)。
 
 ### 2.2 装配时序
 
-1. **已有。** 创建任务时，任务仓储在同一事务初始化探索、起始事实、约束、授权范围和任务。起始事实记录用户原始目标，尚未创建业务 Goal。见 [pentora/tasks/repository.py:63-98](../../tasks/repository.py#L63-L98)、[pentora/graphs/exploration/service.py:93-102](../../graphs/exploration/service.py#L93-L102)。
-2. **已有。** 启动先检查状态、授权、配置和名额，再预留运行编号。runtime_factory 收到任务号、探索号、运行号和配置。现有 agent_factory 只收任务号、运行号、探索服务、资产服务。业务测试用闭包补充任务和发现项服务。工厂只能组装组件，预留编号不代表运行事务已提交。见 [pentora/tasks/service.py:171-201](../../tasks/service.py#L171-L201)、[pentora/engine/tests/test_business.py:19-27](../../engine/tests/test_business.py#L19-L27)。
-3. **已有。** EngineControl 延迟启动线程。任务服务在提交时重新锁定任务、核验原状态、运行号及配置，创建运行记录并保存生命周期活动。预算同步后 EngineRuntime.activate 才放行，首次放行只发一次 start。没有注入组件时任务等待结束，不自动使用 Mock。见 [pentora/tasks/service.py:203-252](../../tasks/service.py#L203-L252)、[pentora/engine/runtime.py:112-131](../../engine/runtime.py#L112-L131)、[pentora/engine/runtime.py:195-211](../../engine/runtime.py#L195-L211)。
+1. **已有。** 创建任务时，任务仓储在同一事务初始化探索、起始事实、约束、授权范围和任务。起始事实记录用户原始目标，尚未创建业务 Goal。见 [pentora/tasks/repository.py:63-98](../../../tasks/repository.py#L63-L98)、[pentora/graphs/exploration/service.py:93-102](../../../graphs/exploration/service.py#L93-L102)。
+2. **已有。** 启动先检查状态、授权、配置和名额，再预留运行编号。runtime_factory 收到任务号、探索号、运行号和配置。现有 agent_factory 只收任务号、运行号、探索服务、资产服务。业务测试用闭包补充任务和发现项服务。工厂只能组装组件，预留编号不代表运行事务已提交。见 [pentora/tasks/service.py:171-201](../../../tasks/service.py#L171-L201)、[pentora/engine/tests/test_business.py:19-27](../../../engine/tests/test_business.py#L19-L27)。
+3. **已有。** EngineControl 延迟启动线程。任务服务在提交时重新锁定任务、核验原状态、运行号及配置，创建运行记录并保存生命周期活动。预算同步后 EngineRuntime.activate 才放行，首次放行只发一次 start。没有注入组件时任务等待结束，不自动使用 Mock。见 [pentora/tasks/service.py:203-252](../../../tasks/service.py#L203-L252)、[pentora/engine/runtime.py:112-131](../../../engine/runtime.py#L112-L131)、[pentora/engine/runtime.py:195-211](../../../engine/runtime.py#L195-L211)。
 4. **建议。** 保留工厂签名。装配时绑定 task_id、run_id 和服务引用，探索号从首次合法写回事务中返回的节点取得。需要在装配时显式绑定探索号的场景可由外层只读配置提供，写入仍按任务归属校验。避免为取得缺失字段在启动事务提交前读取新运行。
-5. **已有。** 运行结束时 Engine 收集取消与退出结果，任务观察线程接管结算，写入任务、运行及审计。资源仍活跃或提交待核实时保留名额。见 [pentora/engine/runtime.py:55-110](../../engine/runtime.py#L55-L110)、[pentora/server/engine.py:52-73](../../server/engine.py#L52-L73)、[pentora/tasks/manager.py:82-135](../../tasks/manager.py#L82-L135)、[pentora/tasks/service.py:255-332](../../tasks/service.py#L255-L332)。
+5. **已有。** 运行结束时 Engine 收集取消与退出结果，任务观察线程接管结算，写入任务、运行及审计。资源仍活跃或提交待核实时保留名额。见 [pentora/engine/runtime.py:55-110](../../../engine/runtime.py#L55-L110)、[pentora/server/engine.py:52-73](../../../server/engine.py#L52-L73)、[pentora/tasks/manager.py:82-135](../../../tasks/manager.py#L82-L135)、[pentora/tasks/service.py:255-332](../../../tasks/service.py#L255-L332)。
 
 ### 2.3 共用数据契约
 
@@ -69,13 +69,13 @@
 | EngineResult | run_id、state、completed、records、error、simulated | 已有引擎最终结果。completed 为已确认工作数，records 为核对记录数。二者均不等于图节点数 |
 | 业务引用 | 建议关联目标 ID、Intent ID、样本名、事实 ID、资产 ID，以及可选的发现项、快照和绑定 ID | 现有业务夹具已有这些值。优先保存于现有节点载荷和真实关系中，不扩充 EngineResult 为全量图快照 |
 
-现有类型见 [pentora/engine/models.py:9-65](../../engine/models.py#L9-L65)、[pentora/tasks/runtime.py:13-31](../../tasks/runtime.py#L13-L31)。调用序号只用于定位一次调用，不提供数据库幂等保证。每次同步业务操作在同一执行线程内取得和归还连接，不跨 await 保留事务。
+现有类型见 [pentora/engine/models.py:9-65](../../../engine/models.py#L9-L65)、[pentora/tasks/runtime.py:13-31](../../../tasks/runtime.py#L13-L31)。调用序号只用于定位一次调用，不提供数据库幂等保证。每次同步业务操作在同一执行线程内取得和归还连接，不跨 await 保留事务。
 
 ## 3. GoalsAgent 详细设计
 
 **职责。** 为当前合成运行准备可查询的目标，将目标文本交给 Planner，并保留与持久化目标的一一对应关系。**非职责。** 不改写任务原始目标和起始事实，不发布工作，不判定目标达成，不启动 Planner 协程。
 
-**已有。** GoalsAgent 为 Python 协议。基础 Mock 返回固定文本元组，业务场景通过局部 Goals 实例写入一个 open 目标，保存 goal_id。见 [pentora/engine/models.py:37-38](../../engine/models.py#L37-L38)、[pentora/engine/tests/mocks/__init__.py:9-17](../../engine/tests/mocks/__init__.py#L9-L17)、[pentora/engine/tests/mocks/documents.py:50-59](../../engine/tests/mocks/documents.py#L50-L59)。
+**已有。** GoalsAgent 为 Python 协议。基础 Mock 返回固定文本元组，业务场景通过局部 Goals 实例写入一个 open 目标，保存 goal_id。见 [pentora/engine/models.py:37-38](../../../engine/models.py#L37-L38)、[pentora/engine/tests/mocks/__init__.py:9-17](../../../engine/tests/mocks/__init__.py#L9-L17)、[pentora/engine/tests/mocks/documents.py:50-59](../../../engine/tests/mocks/documents.py#L50-L59)。
 
 ### 3.1 字段与依赖
 
@@ -98,7 +98,7 @@
 3. 普通 wake 不再调用 goals。建议同一实例完成后重复读取直接返回原结果，初始化进行中拒绝第二个调用。当前正常调度由单个 Planner 协程保证顺序，基础 Mock 没有独立的并发防重能力。
 4. 输入或写入异常使调用失败，取消继续向上传播。提交前失败不发布引用。提交结果不确定时禁止自动重复创建，按任务、运行和模拟来源复查。发生多条匹配时交由人工定位。调用退出清理临时引用和连接，成功的不可变目标引用随运行保留。
 
-**延期。** 跨运行继承目标、批量分解、目标评估及自动补写。当前任务创建的 origin 与本场景新 Goal 可通过同一探索追溯。现有通用 create_node 未自动建立 origin 到 Goal 的边，不能将该边列为当前基线。参见 [pentora/graphs/exploration/service.py:134-149](../../graphs/exploration/service.py#L134-L149)、[pentora/graphs/exploration/service.py:190-197](../../graphs/exploration/service.py#L190-L197)。
+**延期。** 跨运行继承目标、批量分解、目标评估及自动补写。当前任务创建的 origin 与本场景新 Goal 可通过同一探索追溯。现有通用 create_node 未自动建立 origin 到 Goal 的边，不能将该边列为当前基线。参见 [pentora/graphs/exploration/service.py:134-149](../../../graphs/exploration/service.py#L134-L149)、[pentora/graphs/exploration/service.py:190-197](../../../graphs/exploration/service.py#L190-L197)。
 
 ## 4. PlannerAgent 详细设计
 
@@ -118,7 +118,7 @@
 
 ### 4.2 plan 输入、返回与调用时机
 
-**已有。** plan 接收本运行的 EngineEvent 和目标文本元组。输入校验及返回契约见 [pentora/engine/models.py:41-44](../../engine/models.py#L41-L44)、[pentora/engine/runtime.py:195-232](../../engine/runtime.py#L195-L232)。业务场景见 [pentora/engine/tests/mocks/documents.py:62-77](../../engine/tests/mocks/documents.py#L62-L77)。
+**已有。** plan 接收本运行的 EngineEvent 和目标文本元组。输入校验及返回契约见 [pentora/engine/models.py:41-44](../../../engine/models.py#L41-L44)、[pentora/engine/runtime.py:195-232](../../../engine/runtime.py#L195-L232)。业务场景见 [pentora/engine/tests/mocks/documents.py:62-77](../../../engine/tests/mocks/documents.py#L62-L77)。
 
 | 返回值 | 语义及后续行为 |
 |---|---|
@@ -129,7 +129,7 @@
 
 **建议执行步骤。** 先比对事件运行号、目标引用及文本。等待分支立即返回，不持有事务。需要发布时，在一个 run_transaction 内为每份文档写入 intent/open 和 Goal 指向 Intent 的 spawns 边。将 document、goal_id、task_id、run_id 和 source 写入载荷。全部成功后发布工作映射，最后归还编号。任一边失败时整批计划回滚，早先独立提交的 Goal 保留。异常或取消释放局部映射，不发布半批编号。
 
-**通知契约。** [pentora/engine/runtime.py:155-161](../../engine/runtime.py#L155-L161)、[pentora/engine/engine.py:124-131](../../engine/engine.py#L124-L131) 只在已提交、运行中、gate 开放且明确等待时接受 wake。队列已有事件时可合并。接受后若先停止，事件可能未消费。批次发布后无第二批。控制结果未知时不能伪造 False 或重复派发。**延期** 持久化触发列表、多轮规划、自动重领、心跳和最后一轮判断。
+**通知契约。** [pentora/engine/runtime.py:155-161](../../../engine/runtime.py#L155-L161)、[pentora/engine/engine.py:124-131](../../../engine/engine.py#L124-L131) 只在已提交、运行中、gate 开放且明确等待时接受 wake。队列已有事件时可合并。接受后若先停止，事件可能未消费。批次发布后无第二批。控制结果未知时不能伪造 False 或重复派发。**延期** 持久化触发列表、多轮规划、自动重领、心跳和最后一轮判断。
 
 ## 5. WorkerAgent 详细设计
 
@@ -147,11 +147,11 @@
 | Engine 所有 | WorkExecution.handle、started、cancel_reason、result、ended。由运行循环登记和摘除，Agent 不替它创建另一套工作状态 |
 | 测试观测 | 现有 active、peak、seen、entered、release、cancelled。建议补充按工作号独立的进入、允许提交、允许返回、清理完成信号。现有 cancelled 是观测取消的信号，不能当作资源已释放 |
 
-源码依据为 [pentora/engine/tests/mocks/__init__.py:38-77](../../engine/tests/mocks/__init__.py#L38-L77)、[pentora/engine/runtime.py:11-53](../../engine/runtime.py#L11-L53)、[pentora/engine/runtime.py:234-260](../../engine/runtime.py#L234-L260)。并发上限取 EngineConfig.workers，默认 2，合法范围 1 至 8，数据库 max_workers 同样限制为 1 至 8。见 [pentora/engine/models.py:9-19](../../engine/models.py#L9-L19)、[pentora/pentora_sql/schema.sql:132-149](../../pentora_sql/schema.sql#L132-L149)。
+源码依据为 [pentora/engine/tests/mocks/__init__.py:38-77](../../../engine/tests/mocks/__init__.py#L38-L77)、[pentora/engine/runtime.py:11-53](../../../engine/runtime.py#L11-L53)、[pentora/engine/runtime.py:234-260](../../../engine/runtime.py#L234-L260)。并发上限取 EngineConfig.workers，默认 2，合法范围 1 至 8，数据库 max_workers 同样限制为 1 至 8。见 [pentora/engine/models.py:9-19](../../../engine/models.py#L9-L19)、[pentora/pentora_sql/schema.sql:132-149](../../../pentora_sql/schema.sql#L132-L149)。
 
 ### 5.2 check 接口和一次调用
 
-**已有。** check 异步接收一个工作号并返回一份 CheckResult。基础 Mock 负责进入、等待、取消和退出观测，业务子类的 process 将同步写入移出事件循环。见 [pentora/engine/tests/mocks/documents.py:25-49](../../engine/tests/mocks/documents.py#L25-L49)、[pentora/engine/tests/mocks/documents.py:79-119](../../engine/tests/mocks/documents.py#L79-L119)。
+**已有。** check 异步接收一个工作号并返回一份 CheckResult。基础 Mock 负责进入、等待、取消和退出观测，业务子类的 process 将同步写入移出事件循环。见 [pentora/engine/tests/mocks/documents.py:25-49](../../../engine/tests/mocks/documents.py#L25-L49)、[pentora/engine/tests/mocks/documents.py:79-119](../../../engine/tests/mocks/documents.py#L79-L119)。
 
 1. **准入。** Engine 从队列取号，短时串行复核授权，再登记 WorkExecution。Worker 在本批工作映射中查找输入，未知编号直接失败。建议在任何写入前核对该工作属于本运行的已提交计划。测试等待点放在正式事务外。
 2. **核对。** 仅读取预设文本的标题字段。固定样本 A 有标题，B 的标题为空。预期的空标题属于正常业务结果，不抛执行异常。生成文档名、目标编号、工作编号和布尔观察值。
@@ -162,7 +162,7 @@
 
 ### 5.3 故障与并发约束
 
-**已有。** 任务行在 run_transaction 内被锁定。因此两个核对协程可以同时活跃，但同一任务的业务写回事务会串行。running 到 done 在同一事务中，外部读者可能只看到 open 和 done。不能用数据库中 running 数量证明并发上限。见 [pentora/tasks/repository.py:40-46](../../tasks/repository.py#L40-L46)、[pentora/tasks/service.py:51-62](../../tasks/service.py#L51-L62)。
+**已有。** 任务行在 run_transaction 内被锁定。因此两个核对协程可以同时活跃，但同一任务的业务写回事务会串行。running 到 done 在同一事务中，外部读者可能只看到 open 和 done。不能用数据库中 running 数量证明并发上限。见 [pentora/tasks/repository.py:40-46](../../../tasks/repository.py#L40-L46)、[pentora/tasks/service.py:51-62](../../../tasks/service.py#L51-L62)。
 
 **建议。** 授权失败不放行。业务写入失败向上传播，回滚整份文档，其他已提交文档留存。同步线程已经开始后，取消协程不会自动终止该线程。现有场景通过运行级取消事件在提交前检查，适合整批取消。建议为每次调用单列退出确认，区分取消请求、协程已观察、写入线程已退出和提交结果已确认。工作级取消与再次领取延期。
 
@@ -172,7 +172,7 @@
 
 ### 6.1 范围和实例字段
 
-**已有。** Components 只有 goals、planner、worker。main_sessions 保存 exploration_id、seq、created_at，主键为探索号和分段序号。activity 允许 main_seg，但 ExplorationService.record_activity 当前固定追加人工 note。现有表和接口不构成完整对话历史、用户权限系统或会话占用协议。参见 [pentora/engine/models.py:51-55](../../engine/models.py#L51-L55)、[pentora/pentora_sql/schema.sql:65-83](../../pentora_sql/schema.sql#L65-L83)、[pentora/pentora_sql/schema.sql:458-462](../../pentora_sql/schema.sql#L458-L462)、[pentora/pentora_sql/schema.sql:829-830](../../pentora_sql/schema.sql#L829-L830)、[pentora/graphs/exploration/service.py:228-241](../../graphs/exploration/service.py#L228-L241)、[pentora/graphs/exploration/store.py:421-437](../../graphs/exploration/store.py#L421-L437)。
+**已有。** Components 只有 goals、planner、worker。main_sessions 保存 exploration_id、seq、created_at，主键为探索号和分段序号。activity 允许 main_seg，但 ExplorationService.record_activity 当前固定追加人工 note。现有表和接口不构成完整对话历史、用户权限系统或会话占用协议。参见 [pentora/engine/models.py:51-55](../../../engine/models.py#L51-L55)、[pentora/pentora_sql/schema.sql:65-83](../../../pentora_sql/schema.sql#L65-L83)、[pentora/pentora_sql/schema.sql:458-462](../../../pentora_sql/schema.sql#L458-L462)、[pentora/pentora_sql/schema.sql:829-830](../../../pentora_sql/schema.sql#L829-L830)、[pentora/graphs/exploration/service.py:228-241](../../../graphs/exploration/service.py#L228-L241)、[pentora/graphs/exploration/store.py:421-437](../../../graphs/exploration/store.py#L421-L437)。
 
 **建议。** MainAgent 仅负责一个本地用户回合的受理、数据投影、显式命令转交、回复和资源回收。测试装配方在应用服务就绪后创建一个实例，使用测试调用方的 asyncio 循环。它不随 EngineRuntime 退出，不启动常驻会话线程。第一阶段不增加 HTTP 路由、前端或数据库表。
 
@@ -210,7 +210,7 @@
 4. 取消发生在派发之前，禁止进入控制服务。派发之后，只取消对话层的进一步处理，保留后台操作引用直至确认。即使用户不再等候，控制仍可能生效。停止会话不会隐式调用任务停止。暂停、停止任务也不应销毁 Main 自身或丢弃正在返回的控制回执。
 5. 清理时等待本轮同步操作真正退出，按任务号和回合身份条件移除占用，再完成一次回复。错误、取消、尚未进入协程就被取消均应走同一清理责任。调用者离线后仍由受理方负责观察异常。应用关闭先停止接收会话，再收尾已派发操作，最后让既有任务关闭链路接管。
 
-只读依据为 [pentora/tasks/service.py:69-85](../../tasks/service.py#L69-L85)、[pentora/graphs/exploration/service.py:294-324](../../graphs/exploration/service.py#L294-L324)、[pentora/graphs/exploration/service.py:351-361](../../graphs/exploration/service.py#L351-L361)、[pentora/graphs/asset/service.py:93-115](../../graphs/asset/service.py#L93-L115)、[pentora/findings/service.py:55-72](../../findings/service.py#L55-L72)、[pentora/findings/service.py:180-193](../../findings/service.py#L180-L193)。
+只读依据为 [pentora/tasks/service.py:69-85](../../../tasks/service.py#L69-L85)、[pentora/graphs/exploration/service.py:294-324](../../../graphs/exploration/service.py#L294-L324)、[pentora/graphs/exploration/service.py:351-361](../../../graphs/exploration/service.py#L351-L361)、[pentora/graphs/asset/service.py:93-115](../../../graphs/asset/service.py#L93-L115)、[pentora/findings/service.py:55-72](../../../findings/service.py#L55-L72)、[pentora/findings/service.py:180-193](../../../findings/service.py#L180-L193)。
 
 ### 6.4 控制边界和待评审缺口
 
@@ -222,7 +222,7 @@
 | 停止任务 | running 或 paused 且匹配预期运行，要求明确原因。沿用 StopRequest、脱敏规则与原有结算 |
 | 不开放 | 创建、启动、删除、改范围、改归属、人工确认候选、自动唤醒、执行任意文本指令。测试人工备注可在会话外经既有服务单独建立 |
 
-**建议新增的最小前置条件。** 现有 TaskService.control 仅接收任务号、动作和原因。其内部提交校验的是服务本次读到的状态，无法辨认用户原先看到的旧运行。Main 先查详情再调用 control 仍有时间窗口。建议后续在现有任务服务受控路径增加可选预期运行号和允许的前置状态校验，在取得已有命令锁并读取当前任务后、发出任何控制操作前比对。保留原提交阶段复核。不能在 Main 外层先持有同一命令锁再调用 control。若本项尚未实现，Main 只开放查询和拒绝路径验证，不能宣称已具备安全的运行级控制。依据为 [pentora/tasks/service.py:87-98](../../tasks/service.py#L87-L98)、[pentora/tasks/service.py:153-186](../../tasks/service.py#L153-L186)、[pentora/tasks/service.py:226-239](../../tasks/service.py#L226-L239)、[pentora/tasks/manager.py:30-41](../../tasks/manager.py#L30-L41)。
+**建议新增的最小前置条件。** 现有 TaskService.control 仅接收任务号、动作和原因。其内部提交校验的是服务本次读到的状态，无法辨认用户原先看到的旧运行。Main 先查详情再调用 control 仍有时间窗口。建议后续在现有任务服务受控路径增加可选预期运行号和允许的前置状态校验，在取得已有命令锁并读取当前任务后、发出任何控制操作前比对。保留原提交阶段复核。不能在 Main 外层先持有同一命令锁再调用 control。若本项尚未实现，Main 只开放查询和拒绝路径验证，不能宣称已具备安全的运行级控制。依据为 [pentora/tasks/service.py:87-98](../../../tasks/service.py#L87-L98)、[pentora/tasks/service.py:153-186](../../../tasks/service.py#L153-L186)、[pentora/tasks/service.py:226-239](../../../tasks/service.py#L226-L239)、[pentora/tasks/manager.py:30-41](../../../tasks/manager.py#L30-L41)。
 
 **延期。** 身份认证平台、分布式占用、跨进程请求去重、完整聊天历史、前端推送和自动会话续接。现阶段只验证可信本地调用方，任务范围授权不能替代用户控制权限。
 
@@ -230,7 +230,7 @@
 
 ### 7.1 状态和时间只有一个控制来源
 
-**已有。** 创建后只能从 created 启动。running 可暂停，paused 与 interrupted 可恢复，running、paused、interrupted 可按原规则停止。普通暂停保留运行号，中断后恢复创建新运行。completed、failed、timeout、stopped 都是逻辑终态。TaskService 承担转换，TaskManager 串行化控制，Agent 只能返回结果或传播异常。参见 [pentora/tasks/lifecycle.py:27-69](../../tasks/lifecycle.py#L27-L69)、[pentora/tasks/service.py:171-223](../../tasks/service.py#L171-L223)、[pentora/tasks/repository.py:11-25](../../tasks/repository.py#L11-L25)。
+**已有。** 创建后只能从 created 启动。running 可暂停，paused 与 interrupted 可恢复，running、paused、interrupted 可按原规则停止。普通暂停保留运行号，中断后恢复创建新运行。completed、failed、timeout、stopped 都是逻辑终态。TaskService 承担转换，TaskManager 串行化控制，Agent 只能返回结果或传播异常。参见 [pentora/tasks/lifecycle.py:27-69](../../../tasks/lifecycle.py#L27-L69)、[pentora/tasks/service.py:171-223](../../../tasks/service.py#L171-L223)、[pentora/tasks/repository.py:11-25](../../../tasks/repository.py#L11-L25)。
 
 | 触发点 | 既有机制 | 对下一阶段 Agent 的要求 |
 |---|---|---|
@@ -242,20 +242,20 @@
 | 控制超时 | 未派发的 Future 可撤销，已完成的取真实结果，已开始但未知的保留操作句柄继续核实 | Main 显示待复核。未确认前禁止重复发起同一控制。任务实际状态以复核结果为准 |
 | 终止和自然完成竞争 | Engine 记录首次结束意图，TaskService 结合真实退出状态和当前运行号结算。停止已受理但线程还活着时观察者等待 | 不提前清空引用，不让迟到结果覆盖新运行，不把停止请求文本当成最终状态 |
 
-依据为 [pentora/tasks/runtime.py:144-149](../../tasks/runtime.py#L144-L149)、[pentora/engine/engine.py:61-123](../../engine/engine.py#L61-L123)、[pentora/engine/runtime.py:78-193](../../engine/runtime.py#L78-L193)、[pentora/server/engine.py:25-67](../../server/engine.py#L25-L67)、[pentora/tasks/manager.py:82-133](../../tasks/manager.py#L82-L133)、[pentora/tasks/service.py:255-332](../../tasks/service.py#L255-L332)。
+依据为 [pentora/tasks/runtime.py:144-149](../../../tasks/runtime.py#L144-L149)、[pentora/engine/engine.py:61-123](../../../engine/engine.py#L61-L123)、[pentora/engine/runtime.py:78-193](../../../engine/runtime.py#L78-L193)、[pentora/server/engine.py:25-67](../../../server/engine.py#L25-L67)、[pentora/tasks/manager.py:82-133](../../../tasks/manager.py#L82-L133)、[pentora/tasks/service.py:255-332](../../../tasks/service.py#L255-L332)。
 
 ### 7.2 持久化和业务约束
 
 | 数据 | 当前实际语义与边界 | 源码依据 |
 |---|---|---|
-| tasks、agent_runs | tasks.exploration_id 指向探索。运行表通过 task_id 归属任务。逻辑 completed 对应 done 和 done，stopped 对应 done 和 stopped，timeout 对应 timeout 和 stopped。interrupted 在任务表表现为 paused，需结合中断原因解释 | [pentora/pentora_sql/schema.sql:636-668](../../pentora_sql/schema.sql#L636-L668)、[pentora/pentora_sql/schema.sql:132-149](../../pentora_sql/schema.sql#L132-L149)、[pentora/tasks/repository.py:11-25](../../tasks/repository.py#L11-L25)、[pentora/tasks/repository.py:135-155](../../tasks/repository.py#L135-L155) |
-| explorations、exploration_nodes | 探索可为 open、achieved、failed。节点状态按类型约束。节点载荷中的 run_id 和业务编号用于追溯，不是关系型外键。content_version 只在状态、载荷或阻塞原因实际变化时递增，不具备乐观锁语义 | [pentora/pentora_sql/schema.sql:311-351](../../pentora_sql/schema.sql#L311-L351)、[pentora/graphs/exploration/store.py:108-119](../../graphs/exploration/store.py#L108-L119) |
-| exploration_edges、exploration_anchors | 区分有方向的节点关系与节点到资产的锚点。相同节点和资产只保留一个锚点。历史删除依赖业务保护，不能只依赖级联外键 | [pentora/pentora_sql/schema.sql:296-310](../../pentora_sql/schema.sql#L296-L310)、[pentora/pentora_sql/schema.sql:800](../../pentora_sql/schema.sql#L800)、[pentora/pentora_sql/schema.sql:1109-1112](../../pentora_sql/schema.sql#L1109-L1112)、[pentora/graphs/exploration/service.py:172-181](../../graphs/exploration/service.py#L172-L181) |
-| assets、task_asset_links | 全局资产可被多任务复用。数组、关联表与触发器沿用现有写入路径。授权只认批准范围，不能从公司归属、资产匹配或事实覆盖反推 | [pentora/pentora_sql/schema.sql:160-165](../../pentora_sql/schema.sql#L160-L165)、[pentora/pentora_sql/schema.sql:481-489](../../pentora_sql/schema.sql#L481-L489)、[pentora/pentora_sql/schema.sql:839](../../pentora_sql/schema.sql#L839)、[pentora/pentora_sql/schema.sql:1056](../../pentora_sql/schema.sql#L1056)、[pentora/tasks/repository.py:99-106](../../tasks/repository.py#L99-L106) |
-| findings、证据快照及绑定 | 业务 finding_id 与图节点 node_id 分开。快照要先归属当前任务才能绑定。候选状态和审计由真实服务记录产生，不接收伪造的已验证结论 | [pentora/pentora_sql/schema.sql:388-432](../../pentora_sql/schema.sql#L388-L432)、[pentora/pentora_sql/schema.sql:538-542](../../pentora_sql/schema.sql#L538-L542)、[pentora/pentora_sql/schema.sql:715-733](../../pentora_sql/schema.sql#L715-L733)、[pentora/findings/service.py:129-179](../../findings/service.py#L129-L179)、[pentora/graphs/exploration/service.py:363-417](../../graphs/exploration/service.py#L363-L417) |
-| activity、main_sessions | 任务结算将模拟统计置于 task_lifecycle 的 metadata.execution。会话分段索引、人工备注、发现项活动和内存事件各自独立。普通日志不保存原始合成快照、凭据、消息全文或异常堆栈 | [pentora/tasks/repository.py:174-193](../../tasks/repository.py#L174-L193)、[pentora/server/engine.py:61-67](../../server/engine.py#L61-L67)、[pentora/graphs/exploration/service.py:228-241](../../graphs/exploration/service.py#L228-L241) |
+| tasks、agent_runs | tasks.exploration_id 指向探索。运行表通过 task_id 归属任务。逻辑 completed 对应 done 和 done，stopped 对应 done 和 stopped，timeout 对应 timeout 和 stopped。interrupted 在任务表表现为 paused，需结合中断原因解释 | [pentora/pentora_sql/schema.sql:636-668](../../../pentora_sql/schema.sql#L636-L668)、[pentora/pentora_sql/schema.sql:132-149](../../../pentora_sql/schema.sql#L132-L149)、[pentora/tasks/repository.py:11-25](../../../tasks/repository.py#L11-L25)、[pentora/tasks/repository.py:135-155](../../../tasks/repository.py#L135-L155) |
+| explorations、exploration_nodes | 探索可为 open、achieved、failed。节点状态按类型约束。节点载荷中的 run_id 和业务编号用于追溯，不是关系型外键。content_version 只在状态、载荷或阻塞原因实际变化时递增，不具备乐观锁语义 | [pentora/pentora_sql/schema.sql:311-351](../../../pentora_sql/schema.sql#L311-L351)、[pentora/graphs/exploration/store.py:108-119](../../../graphs/exploration/store.py#L108-L119) |
+| exploration_edges、exploration_anchors | 区分有方向的节点关系与节点到资产的锚点。相同节点和资产只保留一个锚点。历史删除依赖业务保护，不能只依赖级联外键 | [pentora/pentora_sql/schema.sql:296-310](../../../pentora_sql/schema.sql#L296-L310)、[pentora/pentora_sql/schema.sql:800](../../../pentora_sql/schema.sql#L800)、[pentora/pentora_sql/schema.sql:1109-1112](../../../pentora_sql/schema.sql#L1109-L1112)、[pentora/graphs/exploration/service.py:172-181](../../../graphs/exploration/service.py#L172-L181) |
+| assets、task_asset_links | 全局资产可被多任务复用。数组、关联表与触发器沿用现有写入路径。授权只认批准范围，不能从公司归属、资产匹配或事实覆盖反推 | [pentora/pentora_sql/schema.sql:160-165](../../../pentora_sql/schema.sql#L160-L165)、[pentora/pentora_sql/schema.sql:481-489](../../../pentora_sql/schema.sql#L481-L489)、[pentora/pentora_sql/schema.sql:839](../../../pentora_sql/schema.sql#L839)、[pentora/pentora_sql/schema.sql:1056](../../../pentora_sql/schema.sql#L1056)、[pentora/tasks/repository.py:99-106](../../../tasks/repository.py#L99-L106) |
+| findings、证据快照及绑定 | 业务 finding_id 与图节点 node_id 分开。快照要先归属当前任务才能绑定。候选状态和审计由真实服务记录产生，不接收伪造的已验证结论 | [pentora/pentora_sql/schema.sql:388-432](../../../pentora_sql/schema.sql#L388-L432)、[pentora/pentora_sql/schema.sql:538-542](../../../pentora_sql/schema.sql#L538-L542)、[pentora/pentora_sql/schema.sql:715-733](../../../pentora_sql/schema.sql#L715-L733)、[pentora/findings/service.py:129-179](../../../findings/service.py#L129-L179)、[pentora/graphs/exploration/service.py:363-417](../../../graphs/exploration/service.py#L363-L417) |
+| activity、main_sessions | 任务结算将模拟统计置于 task_lifecycle 的 metadata.execution。会话分段索引、人工备注、发现项活动和内存事件各自独立。普通日志不保存原始合成快照、凭据、消息全文或异常堆栈 | [pentora/tasks/repository.py:174-193](../../../tasks/repository.py#L174-L193)、[pentora/server/engine.py:61-67](../../../server/engine.py#L61-L67)、[pentora/graphs/exploration/service.py:228-241](../../../graphs/exploration/service.py#L228-L241) |
 
-**事务顺序。** 任务创建、运行准入、目标、整批计划、每份文档、任务结算分别提交。成功阶段不随以后阶段失败而撤销。目标失败无可分发计划，计划失败可留下目标，单文档失败可留下已完成的其他文档。发生取消时，之前已提交的 open 工作可留作历史，不推断它们以后会自动运行。执行阶段仅在原 run_transaction 中传递同一个连接。业务服务自己管理未借用的连接。终态任务和已删除任务继续受 [pentora/tasks/access.py:6-14](../../tasks/access.py#L6-L14) 保护。
+**事务顺序。** 任务创建、运行准入、目标、整批计划、每份文档、任务结算分别提交。成功阶段不随以后阶段失败而撤销。目标失败无可分发计划，计划失败可留下目标，单文档失败可留下已完成的其他文档。发生取消时，之前已提交的 open 工作可留作历史，不推断它们以后会自动运行。执行阶段仅在原 run_transaction 中传递同一个连接。业务服务自己管理未借用的连接。终态任务和已删除任务继续受 [pentora/tasks/access.py:6-14](../../../tasks/access.py#L6-L14) 保护。
 
 **不可混用的信号。** wake 是内存唤醒，不能证明已消费。CheckResult 是协程回执，不能证明目标达成。activity 是可追溯记录，不能当作任务控制队列。线程结束证明执行资源退出，数据库最终状态仍需任务层提交。当前没有把这四项绑定成同一事务的机制，本阶段也不新增。
 
@@ -263,7 +263,7 @@
 
 ### 8.1 本地输入和独立判定依据
 
-**已有基线。** 采用 [pentora/engine/tests/mocks/documents.py:15-23](../../engine/tests/mocks/documents.py#L15-L23) 的固定文档。用隔离的临时 PostgreSQL 和合成记录，在进程内创建应用，显式注入测试组件。域名 docs.example.org 只作精确的 subdomain 授权值和资产标识。快照地址只是固定标签。不得执行 DNS 查询、HTTP 外连、LLM 请求或工具进程。模拟记录必须带 mock 来源，候选项保持未确认和未验证。
+**已有基线。** 采用 [pentora/engine/tests/mocks/documents.py:15-23](../../../engine/tests/mocks/documents.py#L15-L23) 的固定文档。用隔离的临时 PostgreSQL 和合成记录，在进程内创建应用，显式注入测试组件。域名 docs.example.org 只作精确的 subdomain 授权值和资产标识。快照地址只是固定标签。不得执行 DNS 查询、HTTP 外连、LLM 请求或工具进程。模拟记录必须带 mock 来源，候选项保持未确认和未验证。
 
 | 文档 | 输入 | 独立断言 |
 |---|---|---|
@@ -315,10 +315,10 @@
 
 | 已有源码 | 适合复用的验证 | 仍须新增 |
 |---|---|---|
-| [pentora/engine/tests/test_business.py:35-106](../../engine/tests/test_business.py#L35-L106) | 双任务、暂停恢复、关系读回与终态保护 | 同名目标、超过并发容量的独立工作、逐项退出顺序 |
-| [pentora/engine/tests/test_business.py:107-177](../../engine/tests/test_business.py#L107-L177) | 绑定异常、范围不符、写入前停止、绑定中取消 | 提交后回执前窗口、线程退出与调用退出分别记录 |
-| [pentora/engine/tests/freeze_probes.py:155-222](../../engine/tests/freeze_probes.py#L155-L222)、[pentora/engine/tests/freeze_probes.py:473-560](../../engine/tests/freeze_probes.py#L473-L560) | 通知、旧运行、授权、控制调用结果未知 | 与完整业务写入和 Main 控制组合 |
-| [pentora/engine/tests/test_integration.py:97-165](../../engine/tests/test_integration.py#L97-L165)、[pentora/engine/tests/test_integration.py:177-275](../../engine/tests/test_integration.py#L177-L275) | 提交确认、计时、结算重试、停止竞争和暂停补偿 | 复用同一测试环境验证 S7 与会话退出 |
+| [pentora/engine/tests/test_business.py:35-106](../../../engine/tests/test_business.py#L35-L106) | 双任务、暂停恢复、关系读回与终态保护 | 同名目标、超过并发容量的独立工作、逐项退出顺序 |
+| [pentora/engine/tests/test_business.py:107-177](../../../engine/tests/test_business.py#L107-L177) | 绑定异常、范围不符、写入前停止、绑定中取消 | 提交后回执前窗口、线程退出与调用退出分别记录 |
+| [pentora/engine/tests/freeze_probes.py:155-222](../../../engine/tests/freeze_probes.py#L155-L222)、[pentora/engine/tests/freeze_probes.py:473-560](../../../engine/tests/freeze_probes.py#L473-L560) | 通知、旧运行、授权、控制调用结果未知 | 与完整业务写入和 Main 控制组合 |
+| [pentora/engine/tests/test_integration.py:97-165](../../../engine/tests/test_integration.py#L97-L165)、[pentora/engine/tests/test_integration.py:177-275](../../../engine/tests/test_integration.py#L177-L275) | 提交确认、计时、结算重试、停止竞争和暂停补偿 | 复用同一测试环境验证 S7 与会话退出 |
 
 **无前端验收路径。** 通过应用生命周期夹具准备公共服务和隔离测试库，直接调用 TaskService 创建及启动任务。调用者在自己的测试事件循环构造 Main，先提交查询，再等待或取消回合。首轮占用期间验证第二次提交被拒绝。待首轮释放后受理新回合，用旧回合号验证取消隔离。控制路径通过任务服务执行，从另一连接读回状态与审计。最后关闭 Main、退出应用上下文、核对资源并销毁临时库。所有协程控制、图写入与结算均使用真实模块，测试替身只提供确定输入、同步和故障。
 

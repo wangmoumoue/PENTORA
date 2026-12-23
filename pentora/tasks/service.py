@@ -61,6 +61,18 @@ class TaskService:
                 raise UnauthorizedScope("run authorization changed")
             yield conn, original
 
+    def goal_inputs_in(self, conn, task_id, run_id, exploration_id, config):
+        """仅在 run_transaction 持有当前任务锁时提取经复核的运行输入。"""
+        task = self.repo.get(conn, task_id)
+        if (task.run_id != run_id or task.exploration_id != exploration_id or task.status != S.RUNNING
+                or task.llm_profile_id != config.llm_profile_id):
+            raise Conflict("inactive goal run")
+        profile = self.repo.goal_inputs(conn, task)
+        current = self._config(conn, task)
+        if not set(config.scope) <= set(current.scope) or config.constraints != current.constraints:
+            raise UnauthorizedScope("goal authorization changed")
+        return task, profile
+
     # 按任务编号分页查询，可按任务状态筛选。
     def list(self, after_id, limit, status):
         with self.repo.transaction() as conn:

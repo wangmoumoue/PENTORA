@@ -33,7 +33,7 @@ class SessionScope(BaseModel):
     run_id: Positive | None = None
     work_id: Positive | None = None
     segment: Count | None = None
-    source: Literal["mock"] = "mock"
+    source: Literal["mock", "openai"] = "mock"
     template_id: Identifier
     template_version: Identifier
 
@@ -87,10 +87,11 @@ class TurnRecord(BaseModel):
         "success", "cancelled", "history_full", "turn_failed", "invalid_response", "truncated",
         "tool_denied", "tool_failed", "template_error", "capacity_error", "context_invalid",
         "context_too_large", "summary_error", "invalid_request", "wrong_loop", "closed",
+        "authentication", "permission", "upstream",
         "duplicate_request", "timeout", "refused", "protocol", "response_too_large",
         "invalid_output", "invalid_schema", "rate_limited", "transport", "script_mismatch",
     ]
-    source: Literal["mock"] = "mock"
+    source: Literal["mock", "openai"] = "mock"
     model: Annotated[str, Field(pattern=r'^[A-Za-z0-9_.:/-]{1,256}$')]
     profile_id: Positive | None = None
     template_version: Identifier

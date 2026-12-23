@@ -8,20 +8,20 @@
 
 **建议 P0 不修改 v33 数据库。** 在单机、受控合成数据范围内，使用私有目录中每个逻辑会话一个带版本的 JSON 快照。持久的是完整成功消息对和有限的尝试元数据。压缩结果只存在于本次模型输入。会话恢复不重启任务、不恢复授权、不重放工具，也不自动沿用业务结果。
 
-本文替代[前次轻量 Session 设计](PENTORA%20Agent%20Session%20与轻量工具接口架构设计.md)中“只保留短期历史、暂不恢复”的范围决定。保留显式提交、只读工具样本和沿用 Provider 的接口。P/ 表示 /home/wang/code/PENTORA 本地工作树，HEAD fb1eb39。**已有**据当前实现或原报告核对，**建议**从第 3 节起为待开发契约，**延期**不进入下一阶段 P0 清单。本轮没有改动程序、数据库或执行真实模型调用。
+本文替代[前次轻量 Session 设计](../session/PENTORA%20Agent%20Session%20与轻量工具接口架构设计.md)中“只保留短期历史、暂不恢复”的范围决定。保留显式提交、只读工具样本和沿用 Provider 的接口。P/ 表示 /home/wang/code/PENTORA 本地工作树，HEAD fb1eb39。**已有**据当前实现或原报告核对，**建议**从第 3 节起为待开发契约，**延期**不进入下一阶段 P0 清单。本轮没有改动程序、数据库或执行真实模型调用。
 
 ### 1.1 已有实现和不能假定的能力
 
 | 已有事实及源码 | 约束 |
 |---|---|
-| [P/pentora/server/app.py:37-62](../../server/app.py#L37-L62)、[P/pentora/server/engine.py:76-98](../../server/engine.py#L76-L98) 在应用层建立 Engine、任务和图服务。同步工厂获得运行配置，agent_factory 仅收到任务号、运行号和两个图服务 | 没有运行级异步 Provider 创建和清理钩子。不能在同步工厂提前创建跨循环共用的客户端 |
-| [P/pentora/tasks/service.py:171-192](../../tasks/service.py#L171-L192)、[P/pentora/tasks/service.py:226-249](../../tasks/service.py#L226-L249)、[P/pentora/engine/runtime.py:112-194](../../engine/runtime.py#L112-L194) 管理单运行、提交、时间预算、准入和暂停 | Session 不读写任务状态，不维护任务时钟，不独立控制放行 |
-| [P/pentora/engine/runtime.py:55-94](../../engine/runtime.py#L55-L94)、[P/pentora/engine/runtime.py:195-260](../../engine/runtime.py#L195-L260) 的运行线程拥有异步循环。一个规划协程调用 Goals 和 Planner，多个工作协程借用同一 Worker | 共享 Worker 上不能放当前文档、会话游标、累计量或临时消息 |
-| [P/pentora/engine/models.py:31-65](../../engine/models.py#L31-L65) 规定目标、批次和工作回执。[P/pentora/engine/tests/mocks/documents.py:71-133](../../engine/tests/mocks/documents.py#L71-L133) 通过提交后的目标引用和工作映射关联记录 | 模型输出不改变 Engine 的返回契约，历史记录不取代已提交引用 |
-| [P/pentora/engine/tests/mocks/main.py:45-135](../../engine/tests/mocks/main.py#L45-L135) 由应用测试循环管理 Main 的受理、票据、等待、取消和关闭 | 不能用 Session 代替用户入口和权限检查。局部等待超时不等于取消实际查询 |
-| [P/pentora/llm/provider.py:10-16](../../llm/provider.py#L10-L16)、[P/pentora/llm/provider.py:51-117](../../llm/provider.py#L51-L117)、[P/pentora/llm/provider.py:118-200](../../llm/provider.py#L118-L200) 已实现单循环客户端、并发许可、请求截止、取消确认和关闭 | Core 只借用并直接等待 complete，不新增网络重试、限流器、模型池和请求超时器 |
-| [P/pentora/llm/models.py:47-113](../../llm/models.py#L47-L113)、[P/pentora/llm/openai_provider.py:73-131](../../llm/openai_provider.py#L73-L131) 支持文本消息、结构类型、分项用量和终止原因 | 不能假定存在原生工具消息、精确输入分词器、自动历史或已知上下文容量 |
-| [角色架构第 2 节](PENTORA%20Agent%20详细架构设计.md#L22-L73)、[MockAgent 2.0 验收矩阵](PENTORA%20MockAgent%202.0%20实现与验收报告.md#L57-L78)、[LLM 验收报告](../../llm/docs/PENTORA%20LLM模块实现与验收报告.md) | 保留隔离、提交后返回、Main 只读等边界。此前验收不覆盖新增的持久化与压缩 |
+| [P/pentora/server/app.py:37-62](../../../server/app.py#L37-L62)、[P/pentora/server/engine.py:76-98](../../../server/engine.py#L76-L98) 在应用层建立 Engine、任务和图服务。同步工厂获得运行配置，agent_factory 仅收到任务号、运行号和两个图服务 | 没有运行级异步 Provider 创建和清理钩子。不能在同步工厂提前创建跨循环共用的客户端 |
+| [P/pentora/tasks/service.py:171-192](../../../tasks/service.py#L171-L192)、[P/pentora/tasks/service.py:226-249](../../../tasks/service.py#L226-L249)、[P/pentora/engine/runtime.py:112-194](../../../engine/runtime.py#L112-L194) 管理单运行、提交、时间预算、准入和暂停 | Session 不读写任务状态，不维护任务时钟，不独立控制放行 |
+| [P/pentora/engine/runtime.py:55-94](../../../engine/runtime.py#L55-L94)、[P/pentora/engine/runtime.py:195-260](../../../engine/runtime.py#L195-L260) 的运行线程拥有异步循环。一个规划协程调用 Goals 和 Planner，多个工作协程借用同一 Worker | 共享 Worker 上不能放当前文档、会话游标、累计量或临时消息 |
+| [P/pentora/engine/models.py:31-65](../../../engine/models.py#L31-L65) 规定目标、批次和工作回执。[P/pentora/engine/tests/mocks/documents.py:71-133](../../../engine/tests/mocks/documents.py#L71-L133) 通过提交后的目标引用和工作映射关联记录 | 模型输出不改变 Engine 的返回契约，历史记录不取代已提交引用 |
+| [P/pentora/engine/tests/mocks/main.py:45-135](../../../engine/tests/mocks/main.py#L45-L135) 由应用测试循环管理 Main 的受理、票据、等待、取消和关闭 | 不能用 Session 代替用户入口和权限检查。局部等待超时不等于取消实际查询 |
+| [P/pentora/llm/provider.py:10-16](../../../llm/provider.py#L10-L16)、[P/pentora/llm/provider.py:51-117](../../../llm/provider.py#L51-L117)、[P/pentora/llm/provider.py:118-200](../../../llm/provider.py#L118-L200) 已实现单循环客户端、并发许可、请求截止、取消确认和关闭 | Core 只借用并直接等待 complete，不新增网络重试、限流器、模型池和请求超时器 |
+| [P/pentora/llm/models.py:47-113](../../../llm/models.py#L47-L113)、[P/pentora/llm/openai_provider.py:73-131](../../../llm/openai_provider.py#L73-L131) 支持文本消息、结构类型、分项用量和终止原因 | 不能假定存在原生工具消息、精确输入分词器、自动历史或已知上下文容量 |
+| [角色架构第 2 节](../architecture/PENTORA%20Agent%20详细架构设计.md#L22-L73)、[MockAgent 2.0 验收矩阵](../mock/PENTORA%20MockAgent%202.0%20实现与验收报告.md#L57-L78)、[LLM 验收报告](../../../llm/docs/PENTORA%20LLM模块实现与验收报告.md) | 保留隔离、提交后返回、Main 只读等边界。此前验收不覆盖新增的持久化与压缩 |
 
 ### 1.2 四个执行单位与三份数据
 
@@ -44,18 +44,18 @@
 
 ### 2.1 为什么现有表不能直接恢复对话
 
-[P/pentora/database.py:9-14](../../database.py#L9-L14)、[P/pentora/database.py:35-70](../../database.py#L35-L70) 指定版本 33，初始化和版本核对以随库 schema.sql 为准。以下是源码结构核对，未连接工作数据库。
+[P/pentora/database.py:9-14](../../../database.py#L9-L14)、[P/pentora/database.py:35-70](../../../database.py#L35-L70) 指定版本 33，初始化和版本核对以随库 schema.sql 为准。以下是源码结构核对，未连接工作数据库。
 
 | 现有结构 | 可复用信息 | 不能承担的责任 |
 |---|---|---|
-| [P/pentora/pentora_sql/schema.sql:636-668](../../pentora_sql/schema.sql#L636-L668) 的 tasks 与 [P/pentora/pentora_sql/schema.sql:132-150](../../pentora_sql/schema.sql#L132-L150) 的 agent_runs | 任务、探索、软删除状态和运行归属。[P/pentora/tasks/repository.py:14-21](../../tasks/repository.py#L14-L21) 通过运行记录取得运行号 | checkpoint 和 round_no 属于运行。不能将其解释为多角色消息游标或替换运行状态 |
-| [P/pentora/pentora_sql/schema.sql:65-83](../../pentora_sql/schema.sql#L65-L83) 的 activity | 活动摘要、节点、工具、分段、用量。[P/pentora/graphs/exploration/service.py:228-241](../../graphs/exploration/service.py#L228-L241) 的公共人工入口写 note | 没有完整回合承诺、严格消息序列或恢复版本。不能从摘要反推模型输入 |
-| [P/pentora/pentora_sql/schema.sql:458-462](../../pentora_sql/schema.sql#L458-L462) 的 main_sessions | 探索、分段号、创建时间。[P/pentora/graphs/exploration/store.py:421-437](../../graphs/exploration/store.py#L421-L437) 管理分段 | 不含正文、调用者权限、消息对或用量。仅作归属参考 |
-| [P/pentora/pentora_sql/schema.sql:112-121](../../pentora_sql/schema.sql#L112-L121) 的 agent_events | 任务、可选探索与运行、事件类型及对象载荷 | JSONB 可存数据，但现有约束没有保证对话归属、回合唯一、快照格式及恢复顺序 |
-| [P/pentora/pentora_sql/schema.sql:679-713](../../pentora_sql/schema.sql#L679-L713) 的 tool_usage、tools | 工具元数据和调用记录 | 不为本地 MockTool 启用真实工具，也不借用结果字段存完整聊天历史 |
-| [P/pentora/pentora_sql/schema.sql:437-447](../../pentora_sql/schema.sql#L437-L447) 的 llm_profiles | 模型配置引用 | 没有可据以推断剩余上下文容量的字段，不能将密钥、连接地址复制到历史 |
+| [P/pentora/pentora_sql/schema.sql:636-668](../../../pentora_sql/schema.sql#L636-L668) 的 tasks 与 [P/pentora/pentora_sql/schema.sql:132-150](../../../pentora_sql/schema.sql#L132-L150) 的 agent_runs | 任务、探索、软删除状态和运行归属。[P/pentora/tasks/repository.py:14-21](../../../tasks/repository.py#L14-L21) 通过运行记录取得运行号 | checkpoint 和 round_no 属于运行。不能将其解释为多角色消息游标或替换运行状态 |
+| [P/pentora/pentora_sql/schema.sql:65-83](../../../pentora_sql/schema.sql#L65-L83) 的 activity | 活动摘要、节点、工具、分段、用量。[P/pentora/graphs/exploration/service.py:228-241](../../../graphs/exploration/service.py#L228-L241) 的公共人工入口写 note | 没有完整回合承诺、严格消息序列或恢复版本。不能从摘要反推模型输入 |
+| [P/pentora/pentora_sql/schema.sql:458-462](../../../pentora_sql/schema.sql#L458-L462) 的 main_sessions | 探索、分段号、创建时间。[P/pentora/graphs/exploration/store.py:421-437](../../../graphs/exploration/store.py#L421-L437) 管理分段 | 不含正文、调用者权限、消息对或用量。仅作归属参考 |
+| [P/pentora/pentora_sql/schema.sql:112-121](../../../pentora_sql/schema.sql#L112-L121) 的 agent_events | 任务、可选探索与运行、事件类型及对象载荷 | JSONB 可存数据，但现有约束没有保证对话归属、回合唯一、快照格式及恢复顺序 |
+| [P/pentora/pentora_sql/schema.sql:679-713](../../../pentora_sql/schema.sql#L679-L713) 的 tool_usage、tools | 工具元数据和调用记录 | 不为本地 MockTool 启用真实工具，也不借用结果字段存完整聊天历史 |
+| [P/pentora/pentora_sql/schema.sql:437-447](../../../pentora_sql/schema.sql#L437-L447) 的 llm_profiles | 模型配置引用 | 没有可据以推断剩余上下文容量的字段，不能将密钥、连接地址复制到历史 |
 
-旧版本迁移清理清单还列有 agent_prompts 和 conversations，见 [P/pentora/pentora_sql/prune.sql:5-21](../../pentora_sql/prune.sql#L5-L21)。不能依赖旧项目中存在、当前基线中没有的表。**需要一种新的持久文件格式，P0 不需要新增表、列、触发器或迁移。**
+旧版本迁移清理清单还列有 agent_prompts 和 conversations，见 [P/pentora/pentora_sql/prune.sql:5-21](../../../pentora_sql/prune.sql#L5-L21)。不能依赖旧项目中存在、当前基线中没有的表。**需要一种新的持久文件格式，P0 不需要新增表、列、触发器或迁移。**
 
 ### 2.2 选择与代价
 
@@ -74,7 +74,7 @@
 | pentora/agent/core/context.py | ContextBuilder 表示一次构建函数，ContextCompactor 表示纯压缩函数，共用不可变长度策略 | 调用时只读历史快照，不持有 Session、服务或 Provider。无常驻实例 |
 | pentora/agent/core/prompt.py | PromptTemplate 是只读值与渲染函数，调用方提前定义，按版本共享 | 变量仅在本次渲染存在，不设置全局覆盖回调 |
 | pentora/agent/core/mock_tool.py | 不可变 MockTool 声明、目录构建和合成结果查询函数 | 仅由测试方显式注入，权限与调用回执独立 |
-| pentora/agent/tests/ | 临时目录、合成输入、同步事件、故障注入和契约验收 | 实现时加入 [P/pytest.ini:1-4](../../../pytest.ini#L1-L4) 的默认收集范围 |
+| pentora/agent/tests/ | 临时目录、合成输入、同步事件、故障注入和契约验收 | 实现时加入 [P/pytest.ini:1-4](../../../../pytest.ini#L1-L4) 的默认收集范围 |
 
 公共依赖方向为角色引用 Core，Core 只调用 llm 的现有接口和受控存储。运行组件不得反向导入角色实现，Core 不持有 Engine、任务仓储、图服务或 SQL 连接。无需创建协调器、全局会话登记表或额外线程池。
 
@@ -92,7 +92,7 @@
 | instance_id、turn_id、request_id | 每次打开生成新的实例号。Main 外部回合票据和本次模型请求号属于本次尝试，均不放入稳定归属键 |
 | source、template_id、template_version | 绑定合成来源和模板版本。恢复时不允许把 Mock 记录混入真实调用。模板不兼容时拒绝续写，显式开启新会话 |
 
-同步工厂缺少探索号，不能靠文件名或模型回复补齐。首次使用持久模式时由调用方在合法的服务读取中取得归属，读取结束后再打开历史。没有可靠归属时只允许明确选择临时会话，不能把持久化失败静默降级。静态依据见 [P/pentora/server/engine.py:76-98](../../server/engine.py#L76-L98)、[P/pentora/tasks/service.py:51-62](../../tasks/service.py#L51-L62)、[P/pentora/engine/tests/mocks/main.py:45-80](../../engine/tests/mocks/main.py#L45-L80)。
+同步工厂缺少探索号，不能靠文件名或模型回复补齐。首次使用持久模式时由调用方在合法的服务读取中取得归属，读取结束后再打开历史。没有可靠归属时只允许明确选择临时会话，不能把持久化失败静默降级。静态依据见 [P/pentora/server/engine.py:76-98](../../../server/engine.py#L76-L98)、[P/pentora/tasks/service.py:51-62](../../../tasks/service.py#L51-L62)、[P/pentora/engine/tests/mocks/main.py:45-80](../../../engine/tests/mocks/main.py#L45-L80)。
 
 **恢复定位。** 由所有者保留会话引用，其中包含稳定标识与预期归属，不包含密钥或可直接授权的票据。P0 的本地测试显式传回该引用。运行角色按任务、运行、角色和工作范围选取，Main 另核对主体与分段。若引用丢失，不扫描目录猜测最近会话。相同会话标识在错误范围下不得自动创建替代历史。对不可信调用者统一返回历史不可用，内部诊断才区分缺失和拒绝。
 
@@ -166,13 +166,13 @@
 
 ### 5.3 一轮提交与崩溃窗口
 
-1. 存储层同步完成一次文件操作，调用方通过现有异步运行环境的线程卸载能力等待。仅传不可变数据。必须保留可等待的工作句柄，不能因协程取消就认为底层写入已中止。现有夹具也区分线程退出和取消，见 [P/pentora/engine/tests/mocks/documents.py:45-60](../../engine/tests/mocks/documents.py#L45-L60)。
+1. 存储层同步完成一次文件操作，调用方通过现有异步运行环境的线程卸载能力等待。仅传不可变数据。必须保留可等待的工作句柄，不能因协程取消就认为底层写入已中止。现有夹具也区分线程退出和取消，见 [P/pentora/engine/tests/mocks/documents.py:45-60](../../../engine/tests/mocks/documents.py#L45-L60)。
 2. 启动写入前核对归属、锁、预期版本和大小，生成完整候选快照。临时文件与目标在同一目录，写完刷新并同步文件，原子替换后同步目录。普通读取忽略临时文件。创建和恢复均不自动从临时文件挑选所谓最新历史。
 3. **替换前失败**保留旧快照，不发布新成功消息。若已产生模型用量，将已知值标记为本实例未落盘，禁止继续提交并关闭排障。磁盘满、权限不足等错误无法保证这笔计量在进程崩溃后仍可恢复。
 4. **替换后确认丢失**先等待文件工作结束，在独占期间重读。若版本、请求号及完整候选内容相符，且可重新确认持久化，则仅安装一次。若明确仍是旧版本则报告未提交。其他情况进入 faulted 并报告 commit_unknown。目录同步失败时，单纯读到新内容不构成断电持久性保证。
 5. **取消与写入竞争**以已提交的记录为准。提交前观察到取消时不发布成功，尽可能记录取消元数据。写入开始后收到取消必须等结果，已确认的完整回合保留，不再向已取消调用者交付成功，也不能移除记录后重复提交。再次打开只恢复已确认历史。硬崩溃造成的未落盘请求无法从文件重建，不承诺远端恰好调用一次。
 
-**事务边界。** 快照确认只表示模型会话内容被保存。业务层仍需按任务和运行身份独立执行 TaskService.run_transaction。若图事务失败，保留会话中已有的模型结果，但必须标为未经业务验证的对话材料，不能恢复后直接当事实使用。先查已提交业务记录再决定下一步。[P/pentora/tasks/service.py:51-62](../../tasks/service.py#L51-L62)、[P/pentora/engine/tests/mocks/documents.py:155-184](../../engine/tests/mocks/documents.py#L155-L184)。
+**事务边界。** 快照确认只表示模型会话内容被保存。业务层仍需按任务和运行身份独立执行 TaskService.run_transaction。若图事务失败，保留会话中已有的模型结果，但必须标为未经业务验证的对话材料，不能恢复后直接当事实使用。先查已提交业务记录再决定下一步。[P/pentora/tasks/service.py:51-62](../../../tasks/service.py#L51-L62)、[P/pentora/engine/tests/mocks/documents.py:155-184](../../../engine/tests/mocks/documents.py#L155-L184)。
 
 ### 5.4 满额、去重与恢复后的写入资格
 
@@ -196,7 +196,7 @@
 
 **创建与调用。** 由装配方提前建立只读值，多个会话可以引用同一版本。普通 render 函数接收模板与本次变量，按名称做单次替换，返回新的 Message。只允许简单命名占位符，不允许表达式、属性访问、二次解释或按外部路径寻找模板。重复声明、未知变量、缺少必填项、类型不符或渲染超限直接返回 template_error，不回退到未展开的原文。调用结束后释放临时变量，无需另建模板管理器。
 
-系统段只放可信静态内容。用户原文、旧模型输出与 MockTool 内容只按数据段进入用户级消息，不能通过变量成为高权限指令。模板版本一致只保证使用同一声明，不保证不同模型产生相同答案。对照 [ARTEX 模板来源与回退](ARTEX%20Agent%20Core%20公共机制源码剖析.md#L80-L96) 和 [P/pentora/llm/models.py:64-88](../../llm/models.py#L64-L88)。
+系统段只放可信静态内容。用户原文、旧模型输出与 MockTool 内容只按数据段进入用户级消息，不能通过变量成为高权限指令。模板版本一致只保证使用同一声明，不保证不同模型产生相同答案。对照 [ARTEX 模板来源与回退](ARTEX%20Agent%20Core%20公共机制源码剖析.md#L80-L96) 和 [P/pentora/llm/models.py:64-88](../../../llm/models.py#L64-L88)。
 
 ### 6.2 ContextBuilder 组织一次请求
 
@@ -209,7 +209,7 @@ Session 持有只读策略，向构建函数传入已渲染模板、已确认记
 | ContextView | messages 为最终不可变消息序列。original_bytes、used_bytes、summary_bytes 记录正文长度。retained_sequences、omitted_sequences 分别列出保留原文和未展示原文的成功序号 |
 | context_stats | 记录实际模式、计量单位、上限、测量值、摘要覆盖序号、degraded 和受控原因码。仅保存有限诊断信息，不存候选摘要正文 |
 
-**窗口口径。** P0 长度定义为模型输入中每条 Message.content 编码为 UTF-8 后的字节数之和。所有插入到正文里的分隔符、标识、工具投影和摘要均计入。该指标不覆盖 SDK 的 JSON 封装、角色标签或结构声明成本，不是远端精确 Token 限额。输入类型和模型输出上限仍需满足 [P/pentora/llm/models.py:47-88](../../llm/models.py#L47-L88) 与 [P/pentora/llm/provider.py:80-99](../../llm/provider.py#L80-L99)。真正的供应端窗口错误原样分类上抛，不自动重试。
+**窗口口径。** P0 长度定义为模型输入中每条 Message.content 编码为 UTF-8 后的字节数之和。所有插入到正文里的分隔符、标识、工具投影和摘要均计入。该指标不覆盖 SDK 的 JSON 封装、角色标签或结构声明成本，不是远端精确 Token 限额。输入类型和模型输出上限仍需满足 [P/pentora/llm/models.py:47-88](../../../llm/models.py#L47-L88) 与 [P/pentora/llm/provider.py:80-99](../../../llm/provider.py#L80-L99)。真正的供应端窗口错误原样分类上抛，不自动重试。
 
 **预留替换点。** 构建前用一个普通函数根据本次模型配置、结构声明和输出请求确定输入上限，另一个函数 measure 接收完整候选消息序列，返回非负整数。原始视图、每次尾部选择和最终复核都使用同一组函数。字节模式下直接使用 max_input_bytes，max_output_tokens 仍由现有 Provider 校验，不从字节预算扣除 Token。
 
@@ -245,7 +245,7 @@ Session 持有只读策略，向构建函数传入已渲染模板、已确认记
 | input、output、cache_read、cache_write | 每项各有 known_sum 和 missing_count。成功取 LLMResponse.usage，分类失败取 LLMError.usage。未获回执的已尝试请求按未知处理 |
 | request_id、pending_usage | 按请求号识别本次尝试，已提交记录与未确认的临时计量分离。只有落盘的最终记录参与恢复累计 |
 
-Session 打开时从已验证记录重新归并，不同时加载历史总量再叠加各条明细。每条记录先看 attempted，再按字段判空。显式零是已知值，缓存读取不再加到输入里。同一编号的重复确认不得二次入账。快照只读，不在多个 Session 间共享可变总数。按会话本地统计用于诊断，不能承诺覆盖进程崩溃前的远端消耗。依据见 [P/pentora/llm/models.py:15-36](../../llm/models.py#L15-L36)、[P/pentora/llm/openai_provider.py:113-131](../../llm/openai_provider.py#L113-L131)、[P/pentora/llm/tests/test_openai.py:186-198](../../llm/tests/test_openai.py#L186-L198)。
+Session 打开时从已验证记录重新归并，不同时加载历史总量再叠加各条明细。每条记录先看 attempted，再按字段判空。显式零是已知值，缓存读取不再加到输入里。同一编号的重复确认不得二次入账。快照只读，不在多个 Session 间共享可变总数。按会话本地统计用于诊断，不能承诺覆盖进程崩溃前的远端消耗。依据见 [P/pentora/llm/models.py:15-36](../../../llm/models.py#L15-L36)、[P/pentora/llm/openai_provider.py:113-131](../../../llm/openai_provider.py#L113-L131)、[P/pentora/llm/tests/test_openai.py:186-198](../../../llm/tests/test_openai.py#L186-L198)。
 
 ### 7.2 轻量工具数据接口
 
@@ -261,7 +261,7 @@ Session 打开时从已验证记录重新归并，不同时加载历史总量再
 
 **审计与异常。** 每个受理工具调用有一个 started 和一个终结状态。成功、拒绝、失败或取消分开。已完成的工具与本轮模型失败可同时成立。成对事件随本轮最终记录统一保存，进程突然退出前未提交的事件不保证持久。模型返回的文本和 JSON 不能启动任何工具。恢复历史只重建已确认投影，不再次执行。若当前许可不能覆盖历史中的样本，拒绝向该会话继续提供上下文。
 
-**兼容边界。** [P/pentora/llm/openai_provider.py:121-129](../../llm/openai_provider.py#L121-L129) 拒绝模型原生工具块。[P/pentora/llm/mock.py:12-59](../../llm/mock.py#L12-L59) 已支持按请求号匹配完整预设消息及注入同步事件。P0 不扩展 SDK 消息角色，不调用真实 Provider，不将合成结果发往外部。将来有真实工具需求时单独评审，本接口不预设执行能力。
+**兼容边界。** [P/pentora/llm/openai_provider.py:121-129](../../../llm/openai_provider.py#L121-L129) 拒绝模型原生工具块。[P/pentora/llm/mock.py:12-59](../../../llm/mock.py#L12-L59) 已支持按请求号匹配完整预设消息及注入同步事件。P0 不扩展 SDK 消息角色，不调用真实 Provider，不将合成结果发往外部。将来有真实工具需求时单独评审，本接口不预设执行能力。
 
 ## 8. 完整执行、并发和退出逻辑
 
@@ -282,11 +282,11 @@ Session 打开时从已验证记录重新归并，不同时加载历史总量再
 | 情况 | 行为及责任 |
 |---|---|
 | 并发工作 | 不同工作各一份 Session、历史归属和数据投影。Provider 同循环共享。不同循环只共享不可变设置，应用和 Engine 各自建客户端 |
-| 普通暂停 | 保留 [P/pentora/engine/runtime.py:133-162](../../engine/runtime.py#L133-L162) 的关门排空行为。在途角色完成一次已准入操作，暂停不启动下一轮。独立测试可多次显式提交。接入 Engine 前，单次角色准入仅允许一次模型提交。后续轮次必须回到上层重新检查准入 |
-| 请求异常与取消 | 不吞掉 CancelledError。Provider 已在 [P/pentora/llm/provider.py:94-117](../../llm/provider.py#L94-L117) 等待子操作清理。Session 只等待自己的文件操作并结束本轮，不能再次取消 Provider 正在执行的清理 |
+| 普通暂停 | 保留 [P/pentora/engine/runtime.py:133-162](../../../engine/runtime.py#L133-L162) 的关门排空行为。在途角色完成一次已准入操作，暂停不启动下一轮。独立测试可多次显式提交。接入 Engine 前，单次角色准入仅允许一次模型提交。后续轮次必须回到上层重新检查准入 |
+| 请求异常与取消 | 不吞掉 CancelledError。Provider 已在 [P/pentora/llm/provider.py:94-117](../../../llm/provider.py#L94-L117) 等待子操作清理。Session 只等待自己的文件操作并结束本轮，不能再次取消 Provider 正在执行的清理 |
 | aclose 与交付竞争 | 关闭开始后拒绝新提交。未开始写入时禁止发布迟到的成功内容。提交已启动按第 5 节核对，保存结果与向调用者交付分别判断。清理完成才通知退出 |
-| Main 等待超时 | 外部 wait 局部超时仅结束本次等待，保留原票据。取消只针对匹配回合。同步查询仍需等线程退出。见 [P/pentora/engine/tests/mocks/main.py:86-135](../../engine/tests/mocks/main.py#L86-L135) |
-| 应用或任务结束 | 先拒绝新回合，等待角色操作、存储提交及文件锁释放，再由所属循环所有者统一关闭 Provider。清理失败不能宣告运行资源已释放。现有运行收口见 [P/pentora/engine/runtime.py:55-94](../../engine/runtime.py#L55-L94) |
+| Main 等待超时 | 外部 wait 局部超时仅结束本次等待，保留原票据。取消只针对匹配回合。同步查询仍需等线程退出。见 [P/pentora/engine/tests/mocks/main.py:86-135](../../../engine/tests/mocks/main.py#L86-L135) |
+| 应用或任务结束 | 先拒绝新回合，等待角色操作、存储提交及文件锁释放，再由所属循环所有者统一关闭 Provider。清理失败不能宣告运行资源已释放。现有运行收口见 [P/pentora/engine/runtime.py:55-94](../../../engine/runtime.py#L55-L94) |
 
 ### 8.3 四类 Agent 如何复用
 
@@ -297,11 +297,11 @@ Session 打开时从已验证记录重新归并，不同时加载历史总量再
 | Worker | 同一角色并发 check 时为每个 work_id 独立创建或显式恢复。新运行即使工作编号相同也不能复用旧历史 | 核对只读工作映射及结果归属，调用双图和 Finding 业务服务。仍按 CheckResult 返回业务记录数 |
 | Main | 应用循环按可信主体、任务、探索和分段恢复。每次新票据创建新的 Session 实例。只读查询可完全跳过模型 | 用户占用、分段可见性、票据取消、结果投影与权限核验。没有预期运行校验前保持只读，不能控制任务 |
 
-现有调用点见 [P/pentora/engine/runtime.py:195-260](../../engine/runtime.py#L195-L260)、[P/pentora/engine/tests/mocks/documents.py:71-133](../../engine/tests/mocks/documents.py#L71-L133)、[P/pentora/engine/tests/mocks/documents.py:155-184](../../engine/tests/mocks/documents.py#L155-L184) 及 [Main 角色设计](PENTORA%20Agent%20详细架构设计.md#L171-L228)。将来接入时，Server 仅传配置与构造方式，运行 Provider 在 EngineRuntime 所属循环创建并在其退出前关闭。Main 的所有者在应用循环独立装配和关闭。当前没有此跨模块实现。
+现有调用点见 [P/pentora/engine/runtime.py:195-260](../../../engine/runtime.py#L195-L260)、[P/pentora/engine/tests/mocks/documents.py:71-133](../../../engine/tests/mocks/documents.py#L71-L133)、[P/pentora/engine/tests/mocks/documents.py:155-184](../../../engine/tests/mocks/documents.py#L155-L184) 及 [Main 角色设计](../architecture/PENTORA%20Agent%20详细架构设计.md#L171-L228)。将来接入时，Server 仅传配置与构造方式，运行 Provider 在 EngineRuntime 所属循环创建并在其退出前关闭。Main 的所有者在应用循环独立装配和关闭。当前没有此跨模块实现。
 
 ## 9. 可复算的三轮合成文档场景
 
-**组件验收设计，已单独核算输入视图。** 采用 [P/pentora/engine/tests/mocks/documents.py:15-26](../../engine/tests/mocks/documents.py#L15-L26) 的 sample-a 和 sample-b。前者标题为示例甲，后者为空。只使用本地映射和 MockLLMProvider。以下是独立组件用例，不从一个已准入的 Engine 角色内部自动连发请求。
+**组件验收设计，已单独核算输入视图。** 采用 [P/pentora/engine/tests/mocks/documents.py:15-26](../../../engine/tests/mocks/documents.py#L15-L26) 的 sample-a 和 sample-b。前者标题为示例甲，后者为空。只使用本地映射和 MockLLMProvider。以下是独立组件用例，不从一个已准入的 Engine 角色内部自动连发请求。
 
 ### 9.1 预置数据与验收值
 
@@ -323,7 +323,7 @@ Session 打开时从已验证记录重新归并，不同时加载历史总量再
 
 ### 9.2 并发对照与测试计划
 
-为 sample-b 开另一个合法 work_id，固定返回 title_present 为假、长度为 0。两个实例共享模型入口，不共享历史或工具许可。测试方按完整期望请求和独立请求号创建 MockScript，用 entered、release、cancel_seen、cleanup_release、exited 控制顺序。验收时直接比较捕获的消息元组与独立构造的期望值，不使用被测压缩函数产生断言。参见 [P/pentora/llm/mock.py:12-59](../../llm/mock.py#L12-L59)、[P/pentora/llm/tests/test_provider.py:58-139](../../llm/tests/test_provider.py#L58-L139)。
+为 sample-b 开另一个合法 work_id，固定返回 title_present 为假、长度为 0。两个实例共享模型入口，不共享历史或工具许可。测试方按完整期望请求和独立请求号创建 MockScript，用 entered、release、cancel_seen、cleanup_release、exited 控制顺序。验收时直接比较捕获的消息元组与独立构造的期望值，不使用被测压缩函数产生断言。参见 [P/pentora/llm/mock.py:12-59](../../../llm/mock.py#L12-L59)、[P/pentora/llm/tests/test_provider.py:58-139](../../../llm/tests/test_provider.py#L58-L139)。
 
 | 编号 | 故障或操作 | 必须观察到的结果 |
 |---|---|---|
@@ -350,7 +350,7 @@ Session 打开时从已验证记录重新归并，不同时加载历史总量再
 | C21 | 模型报错、提交前取消、替换后取消或丢失确认，再恢复并以同号查询 | 每个已确认请求只占一条记录，失败或早取消不产生消息对，已提交成功不撤销。无重复模型请求或重复用量，无法确认时不准续写 |
 | C22 | 摘要阶段注入取消或未预期异常，再用新请求号提交 | 不触发降级发送，attempted 为假。可写时只记一次非成功结果，清理后额度充足可接收下一轮，旧草稿不可见 |
 
-所有用例使用临时目录和受控同步事件，不靠固定休眠推断并发。首轮仅做组件层模拟，C12 的真实业务部分与 Engine 暂停、旧运行隔离和应用级清理放入后续独立联调，使用隔离 PostgreSQL。已有参照为 [P/pentora/engine/tests/test_mock_v2.py:33-111](../../engine/tests/test_mock_v2.py#L33-L111)、[P/pentora/engine/tests/test_mock_v2.py:114-180](../../engine/tests/test_mock_v2.py#L114-L180)、[P/pentora/engine/tests/test_mock_v2.py:182-341](../../engine/tests/test_mock_v2.py#L182-L341)。不接入生产库、真实模型、网络目标和命令执行。
+所有用例使用临时目录和受控同步事件，不靠固定休眠推断并发。首轮仅做组件层模拟，C12 的真实业务部分与 Engine 暂停、旧运行隔离和应用级清理放入后续独立联调，使用隔离 PostgreSQL。已有参照为 [P/pentora/engine/tests/test_mock_v2.py:33-111](../../../engine/tests/test_mock_v2.py#L33-L111)、[P/pentora/engine/tests/test_mock_v2.py:114-180](../../../engine/tests/test_mock_v2.py#L114-L180)、[P/pentora/engine/tests/test_mock_v2.py:182-341](../../../engine/tests/test_mock_v2.py#L182-L341)。不接入生产库、真实模型、网络目标和命令执行。
 
 ## 10. 优先级和人工 Review 门槛
 

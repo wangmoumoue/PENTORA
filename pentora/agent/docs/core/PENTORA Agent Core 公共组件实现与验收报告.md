@@ -8,18 +8,18 @@
 
 ## 2. 修改清单与持有关系
 
-以下按实现和独立测试顺序排列。组件的公共导出集中在 [core/__init__.py](../core/__init__.py)。
+以下按实现和独立测试顺序排列。组件的公共导出集中在 [core/__init__.py](../../core/__init__.py)。
 
 | 位置 | 职责与持有关系 |
 |---|---|
-| [models.py](../core/models.py) | SessionScope 固定主体、任务、探索、角色、运行或分段、模板和来源。TurnInput 复制输入映射。TurnRecord 校验一条终结记录。ContextView 和 TurnResult 分别承载本次模型输入和交付结果 |
-| [prompt.py](../core/prompt.py) | 装配方创建不可变 PromptTemplate。只允许受信任的 system 或 developer 段和声明过的简单命名字段，按精确类型、单次替换和 UTF-8 上限校验 |
-| [memory.py](../core/memory.py) | ConversationMemory 由 Session 内部不可变记录元组及 history 投影实现。UsageTracker 使用 usage_tracker 归并函数，从已确认记录重算四种用量。缺失与已知零独立统计 |
-| [context.py](../core/context.py) | ContextBuilder 与 ContextCompactor 分别落为 build_context 和 compact_context。策略可共享，候选消息、摘要与诊断数据只属于本次调用 |
-| [transcript.py](../core/transcript.py) | TranscriptStore 共享根目录和容量配置，打开凭据归每个 Session 独占。对完整候选做版本核对、同目录原子替换和同步，按归属恢复 |
-| [mock_tool.py](../core/mock_tool.py) | MockTool 保存不可变文档标题样本。Permission 绑定归属、可见名称和文档。显式查询仅返回存在性和长度。调用号、开始与终结状态、耗时和错误码嵌入回合，归属和请求号由快照头及回合提供 |
-| [session.py](../core/session.py) | AgentSession 由调用方异步新建或恢复，借用同循环 MockLLMProvider，持有本实例额度、历史索引、当前任务及退出信号。关闭等待实际退出，释放文件锁并清除正文引用，Provider 由装配方关闭 |
-| [test_components.py](../tests/test_components.py)、[test_session.py](../tests/test_session.py)、[pytest.ini](../../../pytest.ini) | 分别测试独立组件和联合调用。加入默认收集路径，无新增依赖 |
+| [models.py](../../core/models.py) | SessionScope 固定主体、任务、探索、角色、运行或分段、模板和来源。TurnInput 复制输入映射。TurnRecord 校验一条终结记录。ContextView 和 TurnResult 分别承载本次模型输入和交付结果 |
+| [prompt.py](../../core/prompt.py) | 装配方创建不可变 PromptTemplate。只允许受信任的 system 或 developer 段和声明过的简单命名字段，按精确类型、单次替换和 UTF-8 上限校验 |
+| [memory.py](../../core/memory.py) | ConversationMemory 由 Session 内部不可变记录元组及 history 投影实现。UsageTracker 使用 usage_tracker 归并函数，从已确认记录重算四种用量。缺失与已知零独立统计 |
+| [context.py](../../core/context.py) | ContextBuilder 与 ContextCompactor 分别落为 build_context 和 compact_context。策略可共享，候选消息、摘要与诊断数据只属于本次调用 |
+| [transcript.py](../../core/transcript.py) | TranscriptStore 共享根目录和容量配置，打开凭据归每个 Session 独占。对完整候选做版本核对、同目录原子替换和同步，按归属恢复 |
+| [mock_tool.py](../../core/mock_tool.py) | MockTool 保存不可变文档标题样本。Permission 绑定归属、可见名称和文档。显式查询仅返回存在性和长度。调用号、开始与终结状态、耗时和错误码嵌入回合，归属和请求号由快照头及回合提供 |
+| [session.py](../../core/session.py) | AgentSession 由调用方异步新建或恢复，借用同循环 MockLLMProvider，持有本实例额度、历史索引、当前任务及退出信号。关闭等待实际退出，释放文件锁并清除正文引用，Provider 由装配方关闭 |
+| [test_components.py](../../tests/test_components.py)、[test_session.py](../../tests/test_session.py)、[pytest.ini](../../../../pytest.ini) | 分别测试独立组件和联合调用。加入默认收集路径，无新增依赖 |
 
 设计中的八项职责保留为两个有独立生命周期的对象、不可变数据和普通函数。没有新增 Manager、角色基类或调度循环。
 
