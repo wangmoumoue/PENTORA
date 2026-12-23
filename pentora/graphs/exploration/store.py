@@ -503,6 +503,21 @@ class ExplorationStore:
                AND kind IN ('document_published','document_result') LIMIT 1""", (exp, ids)
         ).fetchone() is not None
 
+    def document_receipt(self, conn, exp, task_id, fact_id):
+        return conn.execute(
+            """SELECT a.metadata->'receipt' AS receipt, s.id AS asset, s.domain, s.type,
+                      f.id AS candidate, f.trigger, f.status, f.verification_status, f.worker,
+                      f.asset_ids, n.state AS finding_state
+               FROM activity a
+               JOIN exploration_anchors x ON x.node_id=a.node_id
+               JOIN assets s ON s.id=x.asset_id
+               JOIN task_asset_links l ON l.asset_id=s.id AND l.task_id=%s AND l.task_id=ANY(s.task_ids)
+               LEFT JOIN findings f ON f.task_id=l.task_id AND f.id::text=a.metadata->'receipt'->>'candidate'
+               LEFT JOIN exploration_nodes n ON n.id=f.node_id AND n.exploration_id=a.exploration_id
+                    AND n.kind='finding' AND n.origin='mock'
+               WHERE a.kind='document_result' AND a.exploration_id=%s AND a.node_id=%s LIMIT 2""",
+            (task_id, exp, fact_id)).fetchall()
+
     def planning_rows(self, conn, exp):
         # 当前任务行已锁定。受控样本最多三个工作，超限交业务层拒绝。
         logs = conn.execute(

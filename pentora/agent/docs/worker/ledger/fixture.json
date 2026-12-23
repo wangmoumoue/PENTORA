@@ -1,0 +1,105 @@
+{
+  "source": "synthetic-local-only",
+  "authorized": [
+    "A01",
+    "A02",
+    "A03"
+  ],
+  "assets": [
+    {
+      "id": "A01",
+      "label": "a01.example.org"
+    },
+    {
+      "id": "A02",
+      "label": "a02.example.org"
+    },
+    {
+      "id": "A03",
+      "label": "a03.example.org"
+    },
+    {
+      "id": "A99",
+      "label": "a99.example.org"
+    }
+  ],
+  "services": [
+    {
+      "id": "S01",
+      "asset": "A01",
+      "revision": "R1"
+    },
+    {
+      "id": "S02",
+      "asset": "A02",
+      "revision": "R2"
+    },
+    {
+      "id": "S03",
+      "asset": "A03",
+      "revision": "R3"
+    },
+    {
+      "id": "S99",
+      "asset": "A99",
+      "revision": "R9"
+    }
+  ],
+  "applications": [
+    {
+      "id": "P01",
+      "asset": "A01",
+      "service": "S01",
+      "revision": "R1"
+    },
+    {
+      "id": "P02",
+      "asset": "A02",
+      "service": "S02",
+      "revision": "R4"
+    },
+    {
+      "id": "P03",
+      "asset": "A03",
+      "service": "S03",
+      "revision": "R3"
+    },
+    {
+      "id": "P99",
+      "asset": "A99",
+      "service": "S99",
+      "revision": "R7"
+    }
+  ],
+  "evidence": [
+    {
+      "id": "E01",
+      "asset": "A01",
+      "app": "P01",
+      "revision": "R1"
+    },
+    {
+      "id": "E02",
+      "asset": "A02",
+      "app": "P02",
+      "revision": "R2"
+    },
+    {
+      "id": "E03",
+      "asset": "A03",
+      "app": "P03",
+      "revision": "R1"
+    },
+    {
+      "id": "E99",
+      "asset": "A99",
+      "app": "P99",
+      "revision": "R8"
+    }
+  ],
+  "rules": [
+    "仅按 authorized 筛选。每项须恰有一条服务、应用和合成登记凭单，且引用对应。",
+    "服务登记版次为本夹具的比对基准。应用或凭单任一不符，每资产至多产生一个待人工复核的数据质量候选。",
+    "凭单只是合成台账行，不表示网络流量或真实证据。"
+  ]
+}

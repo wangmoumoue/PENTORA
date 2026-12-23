@@ -29,7 +29,7 @@ from pentora.tasks.lifecycle import Conflict
 
 
 @contextmanager
-def scenario(dsn, *, catalog=DocumentCatalog(), workers=2, transport=False, script=None, configure=None):
+def scenario(dsn, *, catalog=DocumentCatalog(), workers=2, transport=False, script=None, configure=None, worker_options=None):
     case = replace(CASE, goal="；".join(i.text for i in catalog.items))
     data = draft(*[(i.text, i.category) for i in catalog.items])
     providers, components, calls = [], [], []
@@ -59,7 +59,8 @@ def scenario(dsn, *, catalog=DocumentCatalog(), workers=2, transport=False, scri
         calls.append(key)
         values, marker, reply = steps[index] if script is None else script[index]
         snap = Snapshot("", values, marker, 0, 0, "", 0, False, 0, 0)
-        text = message(snap, catalog, {}, 65536)
+        counts = {"root_domain": 1, "subdomain": 1} if worker_options and index else {}
+        text = message(snap, catalog, counts, 65536)
         expected = LLMRequest((Message("system", TEMPLATE.body), Message("user", text)), output=PlanDraft)
         return build(profile, key, expected, reply)
 
@@ -74,7 +75,7 @@ def scenario(dsn, *, catalog=DocumentCatalog(), workers=2, transport=False, scri
                       (values[:2]+("table_complete",), catalog.needs_marker, proposal("finish"))])
     mode = "openai" if transport else "mock"
     factory = document_planner_factory(case, catalog, goals_source=mode, goals_provider=goals,
-                                       planner_source=mode, planner_provider=planner)
+                                       planner_source=mode, planner_provider=planner, **(worker_options or {}))
 
     def capture(**runtime):
         agents = factory(**runtime)

@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Literal
 
+from pentora.agent.core.document_views import Directory
+
 from pydantic import BaseModel, ConfigDict
 
 
@@ -25,11 +27,22 @@ class DocumentCatalog:
     needs_marker: bool = False
     incomplete: bool = False
     version: str = "sample-v1"
+    edition: Literal["seasons", "colours", "empty"] = "seasons"
+    tools: Directory | None = None
+
+    @property
+    def chapters(self):
+        if self.incomplete:
+            return None
+        return {"seasons": ("春", "夏", "秋"), "colours": ("红", "黄", "蓝", "绿"), "empty": ()}[self.edition]
 
     def __post_init__(self):
         if (self.items not in ((TITLE,), (TITLE, COUNT), (TITLE, COUNT, SUMMARY))
                 or type(self.needs_marker) is not bool or type(self.incomplete) is not bool
-                or self.version != "sample-v1"):
+                or self.edition not in ("seasons", "colours", "empty")
+                or self.tools is not None and type(self.tools) is not Directory
+                or self.version == "sample-v1" and (self.tools is not None or self.edition != "seasons")
+                or self.version not in ("sample-v1", "document-v2")):
             raise ValueError("invalid document catalog")
 
     def result(self, key):
@@ -37,8 +50,8 @@ class DocumentCatalog:
         if key == "A1":
             return "title_present" if "春季目录".strip() else "missing"
         if key == "B1":
-            chapters = () if self.incomplete else ("春", "夏", "秋")
-            return f"chapters_{len(chapters)}" if chapters else "missing"
+            chapters = self.chapters
+            return f"chapters_{len(chapters)}" if chapters is not None else "missing"
         if key == "S1":
             return "table_complete"
         raise ValueError("unknown document")

@@ -74,6 +74,11 @@ class EngineControl:
                     self.summary.update(planner_source=planner.source, worker_source="mock",
                                         planner_rounds=planner.rounds, planner_error=planner.error,
                                         downstream_source="mixed" if planner.source != "mock" else "mock")
+                    if self.agents.document_checkpoints:
+                        model = self.agents.worker.source
+                        self.summary.update(worker_model_source=model, record_source="mock", tool_source="mock")
+                        if model != "mock":
+                            self.summary.update(source="mixed", downstream_source="mixed")
                 if goals.source != "mock" or self.summary.get("planner_source", "mock") != "mock":
                     self.summary["source"] = "mixed"
         return TaskStatus(result.state)
@@ -159,15 +164,34 @@ def approved_openai_provider(*, endpoint, model, key_file):
     return create
 
 
-def document_planner_factory(case, catalog, *, goals_source, goals_provider, planner_source, planner_provider):
+def document_planner_factory(case, catalog, *, goals_source, goals_provider, planner_source, planner_provider,
+                             worker_provider=None, worker_source="mock", document_views=None):
     """仅显式装配预审样本，不读取默认密钥，不加载测试模块。"""
     from pentora.agent.goals import GoalsAgent
     from pentora.agent.planner import MockDocumentWorker, PlannerAgent
     from pentora.engine import Components
 
+    if worker_provider is not None:
+        from dataclasses import replace
+        from pentora.agent.core.document_views import Directory
+        if document_views is not None and catalog.tools is not None and document_views != catalog.tools:
+            raise ValueError("conflicting document directories")
+        tools = document_views if document_views is not None else catalog.tools
+        catalog = replace(catalog, tools=Directory() if tools is None else tools)
+    if (catalog.version == "document-v2") != (worker_provider is not None):
+        raise ValueError("document worker and catalog mismatch")
+
     def build(**runtime):
         goals = GoalsAgent(**runtime, case=case, source=goals_source, provider_factory=goals_provider)
         planner = PlannerAgent(goals, catalog, source=planner_source, provider_factory=planner_provider)
+        if worker_provider is not None:
+            from pentora.agent.worker import WorkerAgent
+            from pentora.findings.service import FindingService
+            worker = WorkerAgent(goals, catalog, FindingService(goals.graph.db, goals.graph),
+                                 worker_source, worker_provider,
+                                 catalog.tools)
+            return Components(goals, _VerifiedPlanner(goals, planner), worker,
+                              multi_round=True, document_checkpoints=True)
         return Components(goals, _VerifiedPlanner(goals, planner), MockDocumentWorker(goals, catalog),
                           multi_round=True)
     return build

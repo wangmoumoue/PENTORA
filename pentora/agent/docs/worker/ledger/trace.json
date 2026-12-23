@@ -1,0 +1,161 @@
+{
+  "mode": "offline_contract_and_negative_control",
+  "model_trace": [],
+  "model_usage": null,
+  "events": [
+    {
+      "step": 1,
+      "utc": "2026-12-23T08:47:18.216404+00:00",
+      "stage": "oracle",
+      "expected_only": [
+        [
+          "A01",
+          "S01",
+          "P01",
+          "E01",
+          []
+        ],
+        [
+          "A02",
+          "S02",
+          "P02",
+          "E02",
+          [
+            "P02"
+          ]
+        ],
+        [
+          "A03",
+          "S03",
+          "P03",
+          "E03",
+          [
+            "E03"
+          ]
+        ]
+      ],
+      "excluded": [
+        "A99"
+      ],
+      "candidate_count_expected": 2
+    },
+    {
+      "step": 2,
+      "utc": "2026-12-23T08:47:18.216523+00:00",
+      "stage": "catalog_probe",
+      "error": "invalid document catalog"
+    },
+    {
+      "step": 3,
+      "utc": "2026-12-23T08:47:18.216573+00:00",
+      "stage": "choice_probe",
+      "error": "literal_error"
+    },
+    {
+      "step": 4,
+      "utc": "2026-12-23T08:47:18.217168+00:00",
+      "stage": "direct_contract_probe",
+      "table": "assets",
+      "caller": "offline_test",
+      "model_selected": false,
+      "wrong_work_rejected": true,
+      "call_id": "80b7ff61d400478088bed5184747d433",
+      "rows": 3
+    },
+    {
+      "step": 5,
+      "utc": "2026-12-23T08:47:18.217274+00:00",
+      "stage": "direct_contract_probe",
+      "table": "services",
+      "caller": "offline_test",
+      "model_selected": false,
+      "wrong_work_rejected": true,
+      "call_id": "ea0bf6dcedcc4339abc59266f029600a",
+      "rows": 3
+    },
+    {
+      "step": 6,
+      "utc": "2026-12-23T08:47:18.217401+00:00",
+      "stage": "direct_contract_probe",
+      "table": "applications",
+      "caller": "offline_test",
+      "model_selected": false,
+      "wrong_work_rejected": true,
+      "call_id": "e90e0d84e980457ea2c529159a5304f5",
+      "rows": 3
+    },
+    {
+      "step": 7,
+      "utc": "2026-12-23T08:47:18.217475+00:00",
+      "stage": "direct_contract_probe",
+      "table": "evidence",
+      "caller": "offline_test",
+      "model_selected": false,
+      "wrong_work_rejected": true,
+      "call_id": "c4e779ea7bd347d389291762076ec143",
+      "rows": 3
+    },
+    {
+      "step": 8,
+      "utc": "2026-12-23T08:47:18.217497+00:00",
+      "stage": "readback",
+      "all_rows_equal": true,
+      "reference_check": true,
+      "model_output": false
+    },
+    {
+      "step": 9,
+      "utc": "2026-12-23T08:47:19.225130+00:00",
+      "stage": "negative_control_created",
+      "task_id": 1,
+      "status": "created",
+      "authorized_count": 3
+    },
+    {
+      "step": 10,
+      "utc": "2026-12-23T08:47:19.235293+00:00",
+      "stage": "server_build",
+      "run_id": 1,
+      "task_id": 1
+    },
+    {
+      "step": 11,
+      "utc": "2026-12-23T08:47:19.235635+00:00",
+      "stage": "assembly_denied",
+      "source": "pentora/agent/planner/agent.py",
+      "line": 115,
+      "error": "invalid document configuration"
+    },
+    {
+      "step": 12,
+      "utc": "2026-12-23T08:47:19.245320+00:00",
+      "stage": "control_error",
+      "detail": "start failed"
+    },
+    {
+      "step": 13,
+      "utc": "2026-12-23T08:47:19.263657+00:00",
+      "stage": "negative_control_final",
+      "run_id": 1,
+      "task_id": 1,
+      "status": "failed",
+      "reason": "start failed",
+      "scope_unchanged": true,
+      "origin_nodes": 1,
+      "result_facts": 0,
+      "edges": 0,
+      "assets": 0,
+      "findings": 0,
+      "engine_active": false,
+      "task_runtime_active": false,
+      "provider_constructions": 0,
+      "model_requests": 0
+    },
+    {
+      "step": 14,
+      "utc": "2026-12-23T08:47:19.265472+00:00",
+      "stage": "closed",
+      "application_closed": true
+    }
+  ]
+}

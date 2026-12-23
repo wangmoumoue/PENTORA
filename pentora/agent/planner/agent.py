@@ -50,8 +50,13 @@ def document_transaction(goals, catalog, cancelled):
         if (not rows or tuple((g.text, g.category) for g in refs) !=
                 tuple((i.text, i.category) for i in catalog.items)):
             raise Conflict("catalog mismatch")
+        manifest = asdict(catalog)
+        if catalog.tools is None and catalog.edition == "seasons":
+            # 原目录的身份摘要在历史回读时保持不变。
+            manifest.pop("tools")
+            manifest.pop("edition")
         identity = dict(task_id=goals.task_id, exploration_id=goals.exploration_id, run_id=goals.run_id,
-                        catalog=digest(asdict(catalog)), goals=args[-1], template=TEMPLATE.version)
+                        catalog=digest(manifest), goals=args[-1], template=TEMPLATE.version)
         plans, work, facts, marker = goals.graph.planning_snapshot_in(conn, identity)
         if not work.keys() <= {item.key for item in catalog.items}:
             raise Conflict("unknown document")
@@ -62,8 +67,12 @@ def document_transaction(goals, catalog, cancelled):
                         or payload["parents"] != [facts[k]["id"] for k in item.requires]
                         or payload["run_id"] != goals.run_id):
                     raise Conflict("wrong work reference")
-            if item.key in facts and facts[item.key]["payload"]["result"] != catalog.result(item.key):
-                raise Conflict("wrong document result")
+            if item.key in facts:
+                if catalog.version == "document-v2":
+                    from pentora.agent.worker.documents import verify
+                    verify(goals, conn, identity, catalog, item.key, work[item.key], facts, plans)
+                elif facts[item.key]["payload"]["result"] != catalog.result(item.key):
+                    raise Conflict("wrong document result")
         yield conn, profile, identity, plans, work, facts, marker
         if cancelled.is_set():
             raise Conflict("cancelled")

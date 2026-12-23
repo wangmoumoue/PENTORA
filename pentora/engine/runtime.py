@@ -16,6 +16,15 @@ class WorkExecution:
     cancel_reason: str = ""
     result: CheckResult | None = None
     ended: bool = False
+    parked: bool = False
+    paused_at: float | None = None
+    suspended: float = 0
+
+    def deadline(self, seconds, task_deadline):
+        end = self.started + self.suspended + seconds
+        if monotonic() >= end:
+            raise TimeoutError("document work expired")
+        return min(end, task_deadline) if task_deadline is not None else end
 
 
 class EngineRuntime:
@@ -143,9 +152,14 @@ class EngineRuntime:
         self._check_pause()
 
     def _check_pause(self):
-        if self.state == "pausing" and not self.active_work and not self.planning:
+        if self.state == "pausing" and not self.planning and all(w.parked for w in self.active_work.values()):
             if self.timeout_handle:
                 self.timeout_handle.cancel()
+            # 仅确认停靠后停止计费，申请暂停和等待在途结果仍然计费。
+            now = monotonic()
+            for work in self.active_work.values():
+                if work.paused_at is None:
+                    work.paused_at = now
             self.state = "paused"
             self.paused.set()
 
@@ -171,13 +185,22 @@ class EngineRuntime:
             self.finish("timeout")
             raise asyncio.CancelledError
 
-    async def _admit(self, *, verify=False):
+    async def _admit(self, *, verify=False, work=None):
         while True:
             self._check_end()
+            if work is not None and not self.gate.is_set():
+                # 此时没有在途请求或事务。保留队列计数、槽位及会话。
+                work.parked = True
+                self._check_pause()
             await self.gate.wait()
             self._check_end()
             if not self.gate.is_set():
                 continue
+            if work is not None:
+                if work.paused_at is not None:
+                    work.suspended += monotonic() - work.paused_at
+                    work.paused_at = None
+                work.parked = False
             if verify and self.authorize is not None:
                 generation = self.generation
                 try:
@@ -193,7 +216,7 @@ class EngineRuntime:
                     self.error = "authorization_revoked"
                     self.finish("stopped")
                     raise asyncio.CancelledError
-            return
+            return self.deadline
 
     async def _planner(self):
         if self.agents is None:
@@ -285,7 +308,13 @@ class EngineRuntime:
             work = WorkExecution(work_id, asyncio.current_task())
             self.active_work[work_id] = work
             try:
-                result = await self.agents.worker.check(work_id)
+                if self.agents.document_checkpoints:
+                    async def checkpoint(work_seconds):
+                        task_deadline = await self._admit(verify=True, work=work)
+                        return work.deadline(work_seconds, task_deadline)
+                    result = await self.agents.worker.check_with_control(work_id, checkpoint)
+                else:
+                    result = await self.agents.worker.check(work_id)
                 self._check_end()
                 if (not isinstance(result, CheckResult) or result.source != "mock"
                         or type(result.work_id) is not int or result.work_id != work_id

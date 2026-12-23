@@ -586,7 +586,7 @@ class ExplorationService:
         self.store.log_activity(conn, exp, "document_plan", "文档规划决定", metadata=dict(meta, ids=ids))
         self.store.save_progress(conn, exp, meta)
 
-    def record_document_result_in(self, conn, identity, intent, result):
+    def record_document_result_in(self, conn, identity, intent, result, *, receipt=None):
         exp = identity["exploration_id"]
         key = intent["payload"]["key"]
         plans, published, _, _ = self.planning_snapshot_in(conn, identity)
@@ -597,11 +597,26 @@ class ExplorationService:
         running = self._patch(conn, current, NodePatch(state="running"))
         payload = dict(key=key, intent_id=intent["id"], source="mock", result=result,
                        run_id=identity["run_id"])
-        fact = self._insert(conn, exp, NodeWrite(kind="fact", state="confirmed", origin="mock", payload=payload))
+        if (intent["payload"]["version"] == "document-v2") != (receipt is not None):
+            raise Conflict("document receipt version")
+        anchors = [receipt["asset"]] if receipt else []
+        fact = self._insert(conn, exp, NodeWrite(kind="fact", state="confirmed", origin="mock",
+                                                 payload=payload, anchor_asset_ids=anchors))
         self.store.add_edge(conn, exp, EdgeWrite(src_id=intent["id"], rel="yields", dst_id=fact["id"]))
         self._patch(conn, running, NodePatch(state="done"))
+        metadata = dict(identity=identity, item=key, payload=payload)
+        if receipt:
+            metadata["receipt"] = receipt
         self.store.log_activity(conn, exp, "document_result", "合成文档核对结果", node_id=fact["id"],
-                                metadata=dict(identity=identity, item=key, payload=payload))
+                                metadata=metadata)
+        return fact["id"]
+
+    def document_receipt_in(self, conn, identity, fact_id):
+        # 调用方已在当前运行事务中核对完整发布记录与边集。
+        rows = self.store.document_receipt(conn, identity["exploration_id"], identity["task_id"], fact_id)
+        if len(rows) != 1 or not rows[0]["receipt"]:
+            raise Conflict("missing document receipt")
+        return rows[0]
 
     def document_marker_in(self, conn, identity):
         if not self.planning_snapshot_in(conn, identity)[3]:

@@ -82,6 +82,7 @@ class Components:
     planner: PlannerAgent
     worker: WorkerAgent
     multi_round: bool = False
+    document_checkpoints: bool = False
 
 
 @dataclass(frozen=True)
