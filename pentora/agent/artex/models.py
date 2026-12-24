@@ -1,6 +1,6 @@
 """ARTEX 风格多 Agent 契约：Goal/Intent/Fact 以数据库节点为身份。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints
@@ -28,6 +28,12 @@ class WaitDraft(_Draft):
     reason: Annotated[str, StringConstraints(max_length=500)]
 
 
+class TodoDraft(_Draft):
+    id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+    text: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
+    done: bool
+
+
 class PlannerDraft(_Draft):
     decision: Literal["progress", "wait", "review"]
     done: bool
@@ -35,10 +41,11 @@ class PlannerDraft(_Draft):
     proofs: Annotated[list[GoalProofDraft], Field(max_length=4)]
     wait: WaitDraft
     reason: Annotated[str, StringConstraints(max_length=500)]
+    todos: Annotated[list[TodoDraft], Field(max_length=32)]
 
 
 class WorkerAnswerDraft(_Draft):
-    action: Literal["observe", "answer", "review"]
+    action: Literal["observe", "record_fact", "record_finding", "record_asset", "answer", "review"]
     summary: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
     payload_json: str
     observation_request: str
@@ -103,6 +110,9 @@ class WorkerResult:
     state: Literal["done", "blocked", "stopped"]
     reason_code: str = ""
     evidence_id: int | None = None
+    observations: int = 0
+    write_counts: dict = field(default_factory=dict)
+    fact_ids: tuple[int, ...] = ()
 
 
 def thaw(value):

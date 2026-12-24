@@ -99,6 +99,10 @@ class Engine:
 
         return self._call(rt, apply)
 
+    def notify_agent(self, run_id, kind="recheck", detail=""):
+        rt = self._current(run_id)
+        return rt.external_event(kind, detail)
+
     def pause(self, run_id):
         rt = self._current(run_id)
         self._call(rt, rt.pause)

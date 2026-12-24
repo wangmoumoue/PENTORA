@@ -21,7 +21,7 @@ from .transcript import TranscriptStore
 # 当前两种装配模式的能力白名单。以后接入新的会话工具时独立授权。
 _SESSION_MODES = MappingProxyType({
     "mock": (MockLLMProvider, frozenset({"mock_tool", "mock_summary", "mock_store"})),
-    "openai": (OpenAIProvider, frozenset()),
+    "openai": (OpenAIProvider, frozenset({"transcript_store"})),
 })
 
 
@@ -64,7 +64,7 @@ class AgentSession:
             raise CoreError("invalid_session")
         self._mock_enabled = "mock_tool" in capabilities
         if ((tools or permission) and not self._mock_enabled
-                or store and "mock_store" not in capabilities
+                or store and not ({"mock_store", "transcript_store"} & capabilities)
                 or policy.mode == "mock_summary" and "mock_summary" not in capabilities):
             raise CoreError("invalid_session")
         self._scope = scope

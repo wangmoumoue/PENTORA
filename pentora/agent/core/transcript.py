@@ -53,7 +53,7 @@ def _validate(scope, records):
     seen = set()
     successful = set()
     for i, row in enumerate(records, 1):
-        if (row.source != "mock" or row.sequence != i or row.request_id in seen or row.template_version != scope.template_version
+        if (row.source != scope.source or row.sequence != i or row.request_id in seen or row.template_version != scope.template_version
                 or (scope.role != "main" and row.turn_id is not None)
                 or (row.outcome == "history_full" and i != len(records))
                 or tuple(sorted(set(row.omitted_sequences))) != row.omitted_sequences
@@ -84,7 +84,7 @@ class TranscriptStore:
         return self._open(scope, True)
 
     def _open(self, scope, restore):
-        if scope.source != "mock":
+        if scope.source not in ("mock", "openai"):
             raise CoreError("history_unavailable")
         fd = None
         try:

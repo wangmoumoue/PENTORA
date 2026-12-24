@@ -385,6 +385,38 @@ class TaskService:
                 self._save(conn, task, "recover", S.INTERRUPTED, "interrupted")
 
     # 先停止接收新操作，再在锁外等待观察线程退出。
+    def agent_control(self, task_id, action, *, goal_text="", vulnclass="", goal_id=None,
+                      intent_id=None, message="", reason=""):
+        from pentora.agent.artex.repository import ArtexRepository
+        with self.repo.transaction() as conn:
+            task = self.repo.get(conn, task_id)
+            exp = task.exploration_id
+            run_id = task.run_id or 0
+        repo = ArtexRepository(self.repo.exploration.db, self.repo.exploration.store,
+                               task_id, exp, run_id)
+        applied = False
+        if action == "add_goal":
+            repo.set_goals([(goal_text, vulnclass)])
+            applied = True
+        elif action == "abandon_goal" and goal_id:
+            applied = repo.abandon_goal(goal_id, reason)
+        elif action == "steer_work" and intent_id:
+            applied = repo.steer_intent(intent_id, message)
+        elif action == "kill_work" and intent_id:
+            applied = repo.kill_intent(intent_id, reason)
+        if applied and self.manager.get(task_id) is not None:
+            try:
+                self.notify_agent(task_id, action)
+            except Conflict:
+                pass
+        return {"applied": applied}
+
+    def notify_agent(self, task_id, kind="recheck", detail=""):
+        rt = self.manager.get(task_id)
+        if rt is None:
+            raise Conflict("no active runtime")
+        return self.manager.invoke(rt, "notify", kind, detail)
+
     def close(self):
         try:
             with self.manager.command(internal=True):

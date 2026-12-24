@@ -12,6 +12,7 @@ class Settings:
     port: int
     log_level: str
     log_format: str = "text"
+    agent_mode: str = "disabled"
 
     @classmethod
     def load(cls):
@@ -38,4 +39,7 @@ class Settings:
         log_format = os.environ.get("PENTORA_LOG_FORMAT", data.get("log_format", "text"))
         if log_format not in ("text", "json"):
             raise ValueError("log_format must be text or json")
-        return cls(dsn, int(port), level, log_format)
+        agent_mode = os.environ.get("PENTORA_AGENT_MODE", data.get("agent_mode", "disabled"))
+        if agent_mode not in ("disabled", "artex"):
+            raise ValueError("agent_mode must be disabled or artex")
+        return cls(dsn, int(port), level, log_format, agent_mode)

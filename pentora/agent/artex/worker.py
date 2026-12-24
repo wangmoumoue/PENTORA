@@ -8,18 +8,19 @@ from uuid import uuid4
 
 from pentora.agent.artex.models import WorkerAnswerDraft, WorkerInput, WorkerResult, thaw
 from pentora.agent.artex.repository import ArtexError
+from pentora.agent.artex.tools import ToolRegistry
 from pentora.agent.core.models import CallContext, CoreError, TurnInput
 from pentora.agent.core.prompt import PromptTemplate
 from pentora.agent.core.session import AgentSession, SessionScope
 
 
 WORKER_TEMPLATE = PromptTemplate(
-    "artex_worker", "v1",
-    """你是 Worker，只执行当前这一个 Intent，不得认领新工作、不得判断 Goal 是否完成。
-你可以先通过 observation_request 请求只读观察；观察结果会进入下一轮上下文。
-看到足够观察后 action=answer：summary 用一句话说明结论，payload_json 必须是单层 JSON 对象字符串。
-无法完成时 action=review，并填写 reason。不要输出 Intent 编号之外的目标或工具动作。
-没有实际观察的结论只能作为未验证模型候选，不能证明 Goal。""",
+    "artex_worker", "v2",
+    """你是任务内的 Worker。Engine 已经把一个 Intent 交给你，你的唯一职责是：在授权范围内完成这一个 Intent，把可复核的产出写回，然后停止；不要认领新工作，不要证明或改变 Goal 状态。
+你必须阅读 intent_id、summary、payload、context 和 observations：context.parents 是已确认的上游事实，context.task 是原始目标、说明和操作约束，context.facts 是相关已核验事实，observations 是之前已经执行的观察记录。摘要只是工作方向，父节点实际内容和观察结果才是判断依据；不得编造未在上下文或观察中出现的事实，不得扩大范围。
+你可以使用只读 observation_tool：action=observe 时在 observation_request 中写清只读请求，下一轮会看到观察结果；工具失败时读取返回的错误并决定重试、改变请求或 review，不要假装观察成功。已有足够可复核观察后 action=answer：summary 只总结观察能够支持的结论，payload_json 必须是与 summary 一致的单层 JSON 对象；evidence_verifier 会检查，未验证输出不能证明 Goal。无法完成时 action=review，写清原因。
+遵守最大交互轮数和任务约束；预算耗尽时保留已有观察，不要伪造完成。不要输出 JSON 以外的文本。""",
+    max_render_bytes=12000,
 )
 
 
@@ -28,7 +29,9 @@ class WorkerAgent:
     source = "mock"
 
     def __init__(self, repository, *, source="mock", provider_factory, template=WORKER_TEMPLATE,
-                 evidence_verifier=None, observation_tool=None, max_turns=4, transcript_store=None):
+                 evidence_verifier=None, observation_tool=None, max_turns=4, transcript_store=None,
+                 tool_registry=None, max_tokens=0, max_tool_calls=0, wrapup_margin=0,
+                 finding_writer=None, asset_writer=None):
         self.repository = repository
         self.source = source
         self.provider_factory = provider_factory
@@ -37,6 +40,17 @@ class WorkerAgent:
         self.observation_tool = observation_tool
         self.max_turns = max_turns
         self.transcript_store = transcript_store
+        if tool_registry is None and observation_tool is not None:
+            tool_registry = ToolRegistry(repository)
+            tool_registry.register("observe", observation_tool)
+        self.tool_registry = tool_registry
+        self.finding_writer = finding_writer
+        self.asset_writer = asset_writer
+        self.max_tokens = max_tokens
+        self.max_tool_calls = max_tool_calls
+        self.wrapup_margin = wrapup_margin
+        self.used_tokens = 0
+        self.used_tool_calls = 0
 
     async def execute(self, item: WorkerInput) -> WorkerResult:
         """只执行 Engine 传入的已认领 Intent；不调用 claim。"""
@@ -49,6 +63,8 @@ class WorkerAgent:
             template_id=self.template.template_id, template_version=self.template.version,
         )
         observations = await asyncio.to_thread(self.repository.observations, item.intent_id)
+        fact_ids = []
+        finding_count = asset_count = 0
         context = await asyncio.to_thread(self.repository.context_for_intent, item.intent_id)
         async with self.provider_factory(None, request_id) as provider:
             if self.transcript_store is not None:
@@ -74,27 +90,101 @@ class WorkerAgent:
                     )
                     result = await session.run_turn(TurnInput(
                         prompt, CallContext(f"{request_id}.{turn}"), output=WorkerAnswerDraft))
+                    usage = result.response.usage
+                    self.used_tokens += (usage.input_tokens or 0) + (usage.output_tokens or 0)
                     draft = WorkerAnswerDraft.model_validate(thaw(result.response.parsed))
                     if draft.action == "observe":
-                        if self.observation_tool is None:
+                        if ((self.max_tokens and self.used_tokens + self.wrapup_margin >= self.max_tokens)
+                                or (self.max_tool_calls and self.used_tool_calls >= self.max_tool_calls)):
+                            await asyncio.to_thread(
+                                self.repository.record_budget_settlement, "worker",
+                                "worker_budget_exhausted",
+                                {"tokens": self.used_tokens, "tool_calls": self.used_tool_calls},
+                                {"observations": len(observations), "facts": len(fact_ids)})
+                            ok = await asyncio.to_thread(self.repository.settle, item.intent_id, item.token,
+                                                         "blocked", "worker_budget_exhausted")
+                            if not ok:
+                                raise ArtexError("claim_lost")
+                            return WorkerResult("blocked", "worker_budget_exhausted")
+                        self.used_tool_calls += 1
+                        if self.tool_registry is not None:
+                            tool_result = await asyncio.to_thread(
+                                self.tool_registry.call, "observe", draft.observation_request, item)
+                            if tool_result.status == "success":
+                                observation = tool_result.output
+                            else:
+                                failure = {"request": draft.observation_request,
+                                           "error": tool_result.error or "observation_failed",
+                                           "call_id": tool_result.call_id}
+                                observations.append(failure)
+                                await asyncio.to_thread(self.repository.record_observation,
+                                                        item.intent_id, draft.observation_request, failure)
+                                continue
+                        elif self.observation_tool is None:
                             ok = await asyncio.to_thread(self.repository.settle, item.intent_id, item.token,
                                                          "blocked", "observation_unavailable")
                             if not ok:
                                 raise ArtexError("claim_lost")
                             return WorkerResult("blocked", "observation_unavailable")
-                        try:
-                            observation = await asyncio.to_thread(self.observation_tool,
-                                                                  draft.observation_request, item)
-                        except Exception:
-                            ok = await asyncio.to_thread(self.repository.settle, item.intent_id, item.token,
-                                                         "blocked", "observation_failed")
-                            if not ok:
-                                raise ArtexError("claim_lost")
-                            return WorkerResult("blocked", "observation_failed")
+                        else:
+                            try:
+                                observation = await asyncio.to_thread(self.observation_tool,
+                                                                      draft.observation_request, item)
+                            except Exception:
+                                failure = {"request": draft.observation_request,
+                                           "error": "observation_failed"}
+                                observations.append(failure)
+                                await asyncio.to_thread(self.repository.record_observation,
+                                                        item.intent_id, draft.observation_request, failure)
+                                continue
                         observations.append({"request": draft.observation_request,
                                              "observation": observation})
                         await asyncio.to_thread(self.repository.record_observation,
                                                 item.intent_id, draft.observation_request, observation)
+                        continue
+                    if draft.action == "record_fact":
+                        try:
+                            working = json.loads(draft.payload_json)
+                        except (TypeError, ValueError):
+                            continue
+                        if not isinstance(working, dict):
+                            continue
+                        provenance, confidence = "model", "unverified"
+                        if self.evidence_verifier is not None:
+                            verdict = await asyncio.to_thread(
+                                self.evidence_verifier, item, draft.summary, working, observations)
+                            if isinstance(verdict, dict) and verdict.get("accepted") is True:
+                                provenance = str(verdict.get("provenance", "observed"))
+                                confidence = str(verdict.get("confidence", "observed"))
+                        fact_id = await asyncio.to_thread(
+                            self.repository.write_working_fact, item.intent_id, item.token,
+                            draft.summary, working, self.source, provenance, confidence, observations)
+                        fact_ids.append(fact_id)
+                        continue
+                    if draft.action in ("record_finding", "record_asset"):
+                        try:
+                            body = json.loads(draft.payload_json)
+                        except (TypeError, ValueError):
+                            continue
+                        if not isinstance(body, dict):
+                            continue
+                        writer = self.finding_writer if draft.action == "record_finding" else self.asset_writer
+                        if writer is None:
+                            continue
+                        try:
+                            written = await asyncio.to_thread(writer, item, draft.summary, body)
+                        except Exception:
+                            observations.append({"request": draft.action, "error": "write_failed"})
+                            await asyncio.to_thread(self.repository.record_observation,
+                                                    item.intent_id, draft.action, {"error": "write_failed"})
+                            continue
+                        if draft.action == "record_finding":
+                            finding_count += 1
+                        else:
+                            asset_count += 1
+                        observations.append({"request": draft.action, "written": written})
+                        await asyncio.to_thread(self.repository.record_observation,
+                                                item.intent_id, draft.action, {"written": written})
                         continue
                     if draft.action == "review":
                         ok = await asyncio.to_thread(self.repository.settle, item.intent_id, item.token,
@@ -111,7 +201,7 @@ class WorkerAgent:
                     provenance, confidence = "model", "unverified"
                     if self.evidence_verifier is not None:
                         verdict = await asyncio.to_thread(
-                            self.evidence_verifier, item, payload, observations)
+                            self.evidence_verifier, item, draft.summary, payload, observations)
                         if isinstance(verdict, dict) and verdict.get("accepted") is True:
                             provenance = str(verdict.get("provenance", "observed"))
                             confidence = str(verdict.get("confidence", "observed"))
@@ -121,9 +211,14 @@ class WorkerAgent:
                         draft.summary, payload, self.source, provenance, confidence, observations,
                         "done" if verified else "blocked",
                         "" if verified else "unverified_evidence")
+                    counts = {"observations": len(observations),
+                              "facts": len(fact_ids) + (1 if verified else 0),
+                              "findings": finding_count, "assets": asset_count,
+                              "tool_calls": self.used_tool_calls}
                     return WorkerResult("done" if verified else "blocked",
                                         "worker_done" if verified else "unverified_evidence",
-                                        evidence_id=fact_id)
+                                        evidence_id=fact_id, observations=len(observations),
+                                        write_counts=counts, fact_ids=tuple([*fact_ids, fact_id]))
         ok = await asyncio.to_thread(self.repository.settle, item.intent_id, item.token,
                                      "blocked", "worker_turn_limit")
         if not ok:

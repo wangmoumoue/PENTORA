@@ -30,6 +30,9 @@ class EngineControl:
             exc.future.result()
             raise
 
+    def notify(self, kind="recheck", detail=""):
+        return self._invoke(self.engine.notify_agent, kind, detail)
+
     def freeze(self):
         self.stop_pending = self._invoke(self.engine.freeze)
 
@@ -117,3 +120,43 @@ def assemble_engine(database, exploration, repository, config=None, agent_factor
                            max_workers=engine.config.workers)
 
     return engine, TaskManager(runtime_factory)
+
+def artex_workflow_factory(*, provider_factory, include_goals=True):
+    """构建 ARTEX 风格组件；provider 配置仍由调用方显式提供。"""
+    def build(**runtime):
+        from pentora.agent.artex import ArtexRepository, GoalsAgent, PlannerAgent, WorkerAgent
+        from pentora.engine import Components
+        database = runtime["tasks"].repo.exploration.db
+        repo = ArtexRepository(database, runtime["graph"].store, runtime["task_id"],
+                               runtime["exploration_id"], runtime["run_id"])
+        goals = GoalsAgent(repo, provider_factory=provider_factory) if include_goals else None
+        return Components(goals=goals, planner=PlannerAgent(repo, provider_factory=provider_factory),
+                          worker=WorkerAgent(repo, provider_factory=provider_factory), artex=True)
+    return build
+
+def default_artex_factory():
+    """默认 ARTEX factory：需显式 agent_mode=artex 且任务配置 openai LLM Profile。"""
+    def build(**runtime):
+        from pentora.agent.artex import ArtexRepository, GoalsAgent, PlannerAgent, WorkerAgent
+        from pentora.engine import Components
+        from pentora.llm import OpenAIProvider, ProviderConfig
+        database = runtime["tasks"].repo.exploration.db
+        profile_id = runtime["config"].llm_profile_id
+        def provider_factory(_profile, request_id):
+            with database.connect() as conn:
+                row = conn.execute(
+                    "SELECT id,format,model,base_url,api_key FROM llm_profiles WHERE id=%s",
+                    (profile_id,),
+                ).fetchone()
+            if row is None or row["format"] != "openai":
+                raise ValueError("ARTEX 当前仅支持 openai LLM profile")
+            return OpenAIProvider(ProviderConfig(row["model"], profile_id=row["id"]),
+                                  api_key=row["api_key"] or "", base_url=row["base_url"] or "")
+        repo = ArtexRepository(database, runtime["graph"].store, runtime["task_id"],
+                               runtime["exploration_id"], runtime["run_id"])
+        return Components(
+            goals=GoalsAgent(repo, provider_factory=provider_factory),
+            planner=PlannerAgent(repo, provider_factory=provider_factory),
+            worker=WorkerAgent(repo, provider_factory=provider_factory),
+            artex=True)
+    return build

@@ -204,6 +204,16 @@ class EngineRuntime:
             self.paused.clear()
             self.state = "running"
 
+    def external_event(self, kind: str = "recheck", detail: str = ""):
+        """线程安全地向当前运行投递外部事件（MainAgent/人工操作使用）。"""
+        if self.loop and not self.loop.is_closed() and not self.ending.is_set():
+            def put():
+                if not self.ending.is_set():
+                    self.event_queue.put_nowait(EngineEvent(self.run_id, kind, detail=detail))
+            self.loop.call_soon_threadsafe(put)
+            return True
+        return False
+
     def wake(self):
         if (self.state != "running" or not self.gate.is_set() or not self.waiting_for_wake
                 or not self.committed or self.agents is None):
@@ -290,10 +300,23 @@ class EngineRuntime:
         planner.wake_callback = self.artex_wake.set
         repo = planner.repository
         no_progress = 0
+        goals_ready = getattr(self.agents, "goals", None) is None
         try:
             event = await self.event_queue.get()
             while not self.ending.is_set():
                 await self._admit(verify=True)
+                if not goals_ready:
+                    self.planning = True
+                    try:
+                        goal_ids = await self.agents.goals.decompose()
+                    finally:
+                        self.planning = False
+                        self._check_pause()
+                    if not goal_ids:
+                        self.error = "goals_empty"
+                        self.finish("failed")
+                        return
+                    goals_ready = True
                 # 聚合同一时刻到达的多个 Worker 结果，避免重复唤醒重复规划。
                 events = [event]
                 await asyncio.sleep(0)

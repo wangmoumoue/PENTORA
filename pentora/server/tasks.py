@@ -1,6 +1,7 @@
 """HTTP adapter for task management."""
 
-from typing import Annotated
+from typing import Annotated, Literal
+from pydantic import BaseModel
 
 from fastapi import APIRouter, Depends, Request, Response
 
@@ -53,6 +54,24 @@ def pause(task_id: ResourceID, service: Service) -> Task:
 @router.post("/{task_id}/resume")
 def resume(task_id: ResourceID, service: Service) -> Task:
     return service.control(task_id, "resume")
+
+
+class MainControlBody(BaseModel):
+    action: Literal["add_goal", "abandon_goal", "steer_work", "kill_work"]
+    goal_text: str = ""
+    vulnclass: str = ""
+    goal_id: int | None = None
+    intent_id: int | None = None
+    message: str = ""
+    reason: str = ""
+
+
+@router.post("/{task_id}/main/control", dependencies=JSON)
+def main_control(task_id: ResourceID, body: MainControlBody, service: Service):
+    return service.agent_control(task_id, body.action, goal_text=body.goal_text,
+                                 vulnclass=body.vulnclass, goal_id=body.goal_id,
+                                 intent_id=body.intent_id, message=body.message,
+                                 reason=body.reason)
 
 
 @router.post("/{task_id}/stop", dependencies=JSON)

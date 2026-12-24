@@ -104,6 +104,34 @@ class ArtexRepository:
                           "open_goals": sum(1 for g in goals if g.state == "open"),
                           "intent_count": len(intents), "fact_count": len(facts)},
             )
+        return fingerprint
+
+    def get_planner_progress(self):
+        with self.database.connect() as conn:
+            row = conn.execute(
+                "SELECT state,reason,fingerprint,failures,next_check_at,updated_at "
+                "FROM planner_progress WHERE exploration_id=%s", (self.exploration_id,)
+            ).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        for key in ("next_check_at", "updated_at"):
+            if hasattr(data.get(key), "isoformat"):
+                data[key] = data[key].isoformat()
+        return data
+
+    def set_planner_progress(self, state: str, reason: str, fingerprint: str = "",
+                             failures: int = 0, next_check_at=None):
+        if state not in ("active", "waiting", "stalled", "needs_attention", "retrying"):
+            raise ArtexError("invalid_planner_progress")
+        with self.database.connect() as conn:
+            conn.execute(
+                "INSERT INTO planner_progress(exploration_id,state,reason,fingerprint,failures,next_check_at,updated_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s,now()) ON CONFLICT (exploration_id) DO UPDATE SET "
+                "state=EXCLUDED.state, reason=EXCLUDED.reason, fingerprint=EXCLUDED.fingerprint, "
+                "failures=EXCLUDED.failures, next_check_at=EXCLUDED.next_check_at, updated_at=now()",
+                (self.exploration_id, state, reason, fingerprint or "", failures, next_check_at),
+            )
 
     def _add_intent(self, conn, item):
         payload = {
@@ -241,6 +269,21 @@ class ArtexRepository:
 
     # ---- Worker claim/settle ----
 
+    def record_tool_call(self, intent_id: int, result):
+        import hashlib
+        import json
+        digest = hashlib.sha256(json.dumps(result.output, ensure_ascii=False,
+                                            sort_keys=True, default=str).encode()).hexdigest()
+        with self.database.connect() as conn:
+            self.store.log_activity(
+                conn, self.exploration_id, "worker_tool_call", "Worker 工具调用",
+                node_id=intent_id,
+                metadata={"run_id": self.run_id, "intent_id": intent_id,
+                          "call_id": result.call_id, "name": result.name,
+                          "status": result.status, "error": result.error,
+                          "output_digest": digest},
+            )
+
     def record_observation(self, intent_id: int, request: str, observation):
         with self.database.connect() as conn:
             self.store.log_activity(
@@ -284,7 +327,7 @@ class ArtexRepository:
                 "AND state='confirmed' AND payload->>'provenance'='observed' ORDER BY id DESC LIMIT 20",
                 (self.exploration_id,),
             ).fetchall()
-        return {"parents": parents,
+        return {"parents": parents, "task": self.task_context(),
                 "facts": [{"fact_id": r["id"], "summary": (r["payload"] or {}).get("summary", "")}
                           for r in facts]}
 
@@ -299,6 +342,98 @@ class ArtexRepository:
         if len(rows) != len(set(ids)):
             return True
         return any(r["state"] not in ("paused", "blocked", "stopped", "exhausted") for r in rows)
+
+    def abandon_goal(self, goal_id: int, reason: str = ""):
+        with self.database.connect() as conn:
+            cur = conn.execute(
+                "UPDATE exploration_nodes SET state='abandoned', content_version=content_version+1 "
+                "WHERE exploration_id=%s AND id=%s AND kind='goal' AND state='open'",
+                (self.exploration_id, goal_id),
+            )
+            if cur.rowcount != 1:
+                return False
+            self.store.log_activity(conn, self.exploration_id, "goal_abandoned", "Goal 被人工废弃",
+                                    node_id=goal_id, metadata={"run_id": self.run_id, "reason": reason})
+            return True
+
+    def steer_intent(self, intent_id: int, message: str) -> bool:
+        with self.database.connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM exploration_nodes WHERE exploration_id=%s AND id=%s AND kind='intent'",
+                (self.exploration_id, intent_id)
+            ).fetchone()
+            if row is None:
+                return False
+            self.store.log_activity(conn, self.exploration_id, "steer_work", "人工引导工作",
+                                    node_id=intent_id, metadata={"run_id": self.run_id,
+                                                                  "message": message})
+            return True
+
+    def kill_intent(self, intent_id: int, reason: str = "") -> bool:
+        with self.database.connect() as conn:
+            cur = conn.execute(
+                "UPDATE exploration_nodes SET state='stopped', blocked_reason=NULL, owner=NULL, "
+                "unclaim_token=NULL, content_version=content_version+1 "
+                "WHERE exploration_id=%s AND id=%s AND kind='intent' "
+                "AND state IN ('open','running','paused','blocked')",
+                (self.exploration_id, intent_id),
+            )
+            if cur.rowcount != 1:
+                return False
+            self.store.log_activity(conn, self.exploration_id, "kill_work", "人工停止工作",
+                                    node_id=intent_id, metadata={"run_id": self.run_id, "reason": reason})
+            return True
+
+    def set_goals(self, items):
+        ids = []
+        with self.database.connect() as conn:
+            for text, vulnclass in items:
+                row = self.store.insert_node(
+                    conn, self.exploration_id, "goal", "open",
+                    {"text": text, "vulnclass": vulnclass}, origin="goals",
+                )
+                ids.append(row["id"])
+            self.store.log_activity(
+                conn, self.exploration_id, "goals_initialized", "Goals 初始化完成",
+                metadata={"run_id": self.run_id, "goal_ids": ids},
+            )
+        return tuple(ids)
+
+    def task_context(self):
+        with self.database.connect() as conn:
+            task = conn.execute(
+                "SELECT goal,description FROM tasks WHERE id=%s AND deleted_at IS NULL",
+                (self.task_id,)
+            ).fetchone()
+            rows = conn.execute(
+                "SELECT kind,text FROM task_constraints WHERE exploration_id=%s ORDER BY id",
+                (self.exploration_id,)
+            ).fetchall()
+        return {"goal": task["goal"] if task else "", "description": task["description"] if task else "",
+                "constraints": [{"kind": r["kind"], "text": r["text"]} for r in rows]}
+
+    def record_budget_settlement(self, role: str, reason: str, usage: dict, counts: dict):
+        with self.database.connect() as conn:
+            self.store.log_activity(
+                conn, self.exploration_id, "agent_budget_settlement", "Agent 预算结算",
+                metadata={"run_id": self.run_id, "role": role, "reason": reason,
+                          "usage": usage, "counts": counts})
+
+    def set_todos(self, todos):
+        data = [{"id": t.id, "text": t.text, "done": t.done} for t in todos]
+        with self.database.connect() as conn:
+            self.store.log_activity(
+                conn, self.exploration_id, "planner_todo", "Planner Todo 更新",
+                metadata={"run_id": self.run_id, "todos": data})
+        return data
+
+    def get_todos(self):
+        with self.database.connect() as conn:
+            row = conn.execute(
+                "SELECT metadata FROM activity WHERE exploration_id=%s AND kind='planner_todo' "
+                "ORDER BY id DESC LIMIT 1", (self.exploration_id,)
+            ).fetchone()
+        return list((row["metadata"] or {}).get("todos", [])) if row else []
 
     def relations(self):
         with self.database.connect() as conn:
@@ -388,6 +523,32 @@ class ArtexRepository:
                 metadata={"run_id": self.run_id, "state": state, "reason": reason},
             )
             return True
+
+    def write_working_fact(self, intent_id: int, token: str, summary: str, payload: dict, source: str,
+                           provenance: str, confidence: str, observations=None):
+        with self.database.connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM exploration_nodes WHERE exploration_id=%s AND id=%s "
+                "AND kind='intent' AND state='running' AND unclaim_token=%s FOR UPDATE",
+                (self.exploration_id, intent_id, token)
+            ).fetchone()
+            if row is None:
+                raise ArtexError("claim_lost")
+            verified = provenance == "observed" and confidence == "observed"
+            fact_payload = {"summary": summary, "intent_id": intent_id, "payload": payload,
+                            "provenance": provenance, "confidence": confidence, "source": source,
+                            "observations": observations or [], "working": True}
+            fact = self.store.insert_node(
+                conn, self.exploration_id, "fact", "confirmed" if verified else "dismissed",
+                fact_payload, origin="worker", complete=verified,
+            )
+            self._edge(conn, intent_id, "yields", fact["id"])
+            self.store.log_activity(
+                conn, self.exploration_id, "worker_working_fact", "Worker 中间 Fact",
+                node_id=intent_id, metadata={"run_id": self.run_id, "intent_id": intent_id,
+                                              "fact_id": fact["id"], "verified": verified},
+            )
+            return fact["id"]
 
     def write_fact(self, intent_id: int, token: str, summary: str, payload: dict, source: str = "mock",
                    provenance: str = "model", confidence: str = "unverified", observations=None,
