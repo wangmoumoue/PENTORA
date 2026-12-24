@@ -79,6 +79,8 @@ class EngineRuntime:
         self.ending = asyncio.Event()
         self.paused = Event()
         self.pause_requested = Event()
+        self.artex_wake = asyncio.Event()
+        self.artex_claiming = 0
 
     def _run(self):
         try:
@@ -96,9 +98,14 @@ class EngineRuntime:
     async def _serve(self):
         self.loop = asyncio.get_running_loop()
         try:
-            self._spawn(self._planner, "planner")
-            for index in range(self.config.workers):
-                self._spawn(self._worker, f"worker-{index}")
+            if self.agents is not None and getattr(self.agents, "artex", False):
+                self._spawn(self._artex_planner, "artex-planner")
+                for index in range(self.config.workers):
+                    self._spawn(lambda index=index: self._artex_worker(index), f"artex-worker-{index}")
+            else:
+                self._spawn(self._planner, "planner")
+                for index in range(self.config.workers):
+                    self._spawn(self._worker, f"worker-{index}")
             self.state = "running"
             self.ready.set()
             if self.abort_start.is_set():
@@ -179,7 +186,8 @@ class EngineRuntime:
         self._check_pause()
 
     def _check_pause(self):
-        if self.state == "pausing" and not self.planning and all(w.parked for w in self.active_work.values()):
+        if (self.state == "pausing" and not self.planning and not self.artex_claiming
+                and all(w.parked for w in self.active_work.values())):
             if self.timeout_handle:
                 self.timeout_handle.cancel()
             # 仅确认停靠后停止计费，申请暂停和等待在途结果仍然计费。
@@ -244,6 +252,226 @@ class EngineRuntime:
                     self.finish("stopped")
                     raise asyncio.CancelledError
             return self.deadline
+
+    async def _artex_claim(self, repo, owner):
+        """把同步 claim 包成可取消等待；取消时等待 claim 结果并回滚已创建的认领。"""
+        job = asyncio.create_task(asyncio.to_thread(repo.claim_next, owner))
+        try:
+            return await asyncio.shield(job)
+        except asyncio.CancelledError:
+            # 数据库 claim 可能已经提交，必须等它返回后再结算，不能留下 running/token。
+            while not job.done():
+                try:
+                    await asyncio.shield(job)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            item = None
+            if not job.cancelled():
+                try:
+                    item = job.result()
+                except Exception:
+                    item = None
+            if item is not None:
+                try:
+                    await asyncio.to_thread(repo.settle, item.intent_id, item.token,
+                                            "stopped", "claim_cancelled")
+                except Exception:
+                    pass
+            raise
+
+    async def _artex_planner(self):
+        """Engine 持有的 Planner 循环；PlannerAgent 只做单轮。"""
+        if self.agents is None:
+            await self.ending.wait()
+            return
+        planner = self.agents.planner
+        planner.wake_callback = self.artex_wake.set
+        repo = planner.repository
+        no_progress = 0
+        try:
+            event = await self.event_queue.get()
+            while not self.ending.is_set():
+                await self._admit(verify=True)
+                # 聚合同一时刻到达的多个 Worker 结果，避免重复唤醒重复规划。
+                events = [event]
+                await asyncio.sleep(0)
+                while not self.event_queue.empty():
+                    try:
+                        events.append(self.event_queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                self.planning = True
+                try:
+                    if await asyncio.to_thread(repo.goals_met):
+                        self.finish("completed")
+                        return
+                    from pentora.agent.artex.models import TriggerEvent
+                    triggers = tuple(TriggerEvent(e.kind, intent_id=e.work_id, detail=e.detail,
+                                                  evidence_id=e.evidence_id) for e in events)
+                    result = await planner.plan_round(triggers)
+                finally:
+                    self.planning = False
+                    self._check_pause()
+                if result.kind == "no_progress":
+                    if await asyncio.to_thread(repo.has_work):
+                        # Planner 暂时没有新动作，但 Worker 仍在有效工作：不能失败。
+                        no_progress = 0
+                        self.artex_wake.set()
+                        try:
+                            event = await asyncio.wait_for(self.event_queue.get(), timeout=0.2)
+                        except TimeoutError:
+                            event = EngineEvent(self.run_id, "recheck")
+                        continue
+                    no_progress += 1
+                    if no_progress == 1:
+                        event = EngineEvent(self.run_id, "planning_recovery")
+                        continue
+                    self.error = "planning_no_progress"
+                    self.finish("failed")
+                    return
+                no_progress = 0
+                if result.kind == "review":
+                    self.error = result.reason_code or "planning_review"
+                    self.finish("failed")
+                    return
+                if result.kind == "wait":
+                    self.artex_wake.set()
+                    self.waiting_for_wake = True
+                    try:
+                        if result.prerequisite_ids:
+                            while not self.ending.is_set():
+                                if await asyncio.to_thread(repo.wait_satisfied, result.prerequisite_ids):
+                                    event = EngineEvent(self.run_id, "recheck")
+                                    break
+                                try:
+                                    event = await asyncio.wait_for(
+                                        self.event_queue.get(), timeout=max(result.delay_seconds, 0.1))
+                                    break
+                                except TimeoutError:
+                                    event = EngineEvent(self.run_id, "recheck")
+                                    break
+                        else:
+                            try:
+                                event = await asyncio.wait_for(
+                                    self.event_queue.get(), timeout=max(result.delay_seconds, 0.1))
+                            except TimeoutError:
+                                event = EngineEvent(self.run_id, "recheck")
+                    finally:
+                        self.waiting_for_wake = False
+                    continue
+                # progress：依据实际数据库状态决定是否回 Planner。
+                self.artex_wake.set()
+                if await asyncio.to_thread(repo.goals_met):
+                    self.finish("completed")
+                    return
+                if not await asyncio.to_thread(repo.has_work):
+                    event = EngineEvent(self.run_id, "recheck")
+                    continue
+                # 已有 Worker 在运行：等待 Worker 结果事件，不短周期打扰 Planner。
+                event = await self.event_queue.get()
+        except AuthorizationRevoked:
+            self.error = "authorization_revoked"
+            self.finish("stopped")
+            return
+
+    async def _artex_worker(self, index):
+        if self.agents is None:
+            await self.ending.wait()
+            return
+        planner = self.agents.planner
+        repo = planner.repository
+        owner = f"artex-worker-{index}"
+        while not self.ending.is_set():
+            # 先经过运行准入（暂停/授权/截止时间），再修改数据库 Intent 状态。
+            await self._admit(verify=True)
+            work = None
+            item = None
+            self.artex_claiming += 1
+            try:
+                item = await self._artex_claim(repo, owner)
+                if item is None:
+                    self.artex_wake.clear()
+                    item = await self._artex_claim(repo, owner)
+                if item is not None:
+                    work = WorkExecution(item.intent_id, asyncio.current_task())
+                    self.active_work[item.intent_id] = work
+            finally:
+                self.artex_claiming -= 1
+                self._check_pause()
+            if item is None:
+                await self.artex_wake.wait()
+                continue
+            stop_beat = asyncio.Event()
+            worker_task = asyncio.current_task()
+
+            async def heartbeat():
+                while not stop_beat.is_set():
+                    await asyncio.sleep(2)
+                    try:
+                        ok = await asyncio.to_thread(repo.heartbeat, item.intent_id, item.token, item.owner)
+                    except Exception:
+                        work.cancel_reason = "heartbeat_failed"
+                        worker_task.cancel()
+                        return
+                    if not ok:
+                        work.cancel_reason = "claim_lost"
+                        worker_task.cancel()
+                        return
+
+            beat = asyncio.create_task(heartbeat())
+            result = None
+            try:
+                await self._admit(verify=True, work=work)
+                result = await self.agents.worker.execute(item)
+                if result.state == "done":
+                    self.completed += 1
+                    self.records += 1
+            except asyncio.CancelledError:
+                if work.cancel_reason == "heartbeat_failed":
+                    try:
+                        settled = await asyncio.to_thread(
+                            repo.settle, item.intent_id, item.token, "blocked", "heartbeat_failed")
+                    except Exception:
+                        settled = False
+                    if not settled:
+                        self.error = "worker_settle_failed"
+                        self.finish("failed")
+                        return
+                elif work.cancel_reason != "claim_lost":
+                    # 停止/超时/授权撤销：释放 running + token，避免数据库残留。
+                    try:
+                        settled = await asyncio.to_thread(
+                            repo.settle, item.intent_id, item.token, "stopped", "worker_cancelled")
+                    except Exception:
+                        settled = False
+                    if not settled:
+                        self.error = "worker_settle_failed"
+                    # 运行结束的取消必须继续向上传播。
+                    raise
+            except Exception as exc:  # worker 失败不能悄悄变成完成
+                try:
+                    settled = await asyncio.to_thread(
+                        repo.settle, item.intent_id, item.token, "blocked", type(exc).__name__)
+                except Exception:
+                    settled = False
+                if not settled:
+                    self.error = "worker_settle_failed"
+                    self.finish("failed")
+                    return
+            finally:
+                stop_beat.set()
+                beat.cancel()
+                await asyncio.gather(beat, return_exceptions=True)
+                work.ended = True
+                self.active_work.pop(item.intent_id, None)
+                self._check_pause()
+                if not self.ending.is_set():
+                    self.event_queue.put_nowait(EngineEvent(
+                        self.run_id, "worker_result", work_id=item.intent_id,
+                        detail=result.reason_code if result is not None else "worker_interrupted",
+                        evidence_id=result.evidence_id if result is not None else None))
 
     async def _planner(self):
         if self.agents is None:
@@ -335,7 +563,7 @@ class EngineRuntime:
             work = WorkExecution(work_id, asyncio.current_task())
             self.active_work[work_id] = work
             try:
-                if self.agents.document_checkpoints:
+                if self.agents.checkpointed_worker:
                     async def checkpoint(work_seconds):
                         task_deadline = await self._admit(verify=True, work=work)
                         return work.deadline(work_seconds, task_deadline)

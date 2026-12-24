@@ -74,6 +74,21 @@ def filter_values(raw, allowed, field):
     return values
 
 
+
+_MATERIAL_PUBLIC_FIELDS = ("contract_version", "goal_id", "work_id", "operation", "source")
+
+
+def public_node(node):
+    """普通查询的节点投影：材料 intent/fact 仅保留业务摘要，不返回原始材料或内部回执。"""
+    data = node.model_dump(mode="json") if hasattr(node, "model_dump") else dict(node)
+    payload = data.get("payload")
+    kind = data.get("kind") or data.get("type")
+    if (isinstance(payload, dict) and payload.get("contract_version") == "material-v1"
+            and kind in ("intent", "fact")):
+        data["payload"] = {k: payload[k] for k in _MATERIAL_PUBLIC_FIELDS if k in payload}
+    return data
+
+
 class ExplorationService:
     def __init__(self, database, store=None):
         self.db = database
@@ -121,12 +136,12 @@ class ExplorationService:
     def get_node(self, task_id: PositiveID, node_id: PositiveID):
         with self._read() as conn:
             exp = require_task(conn, task_id)["exploration_id"]
-            return node_record(self.store.node(conn, exp, node_id))
+            return public_node(node_record(self.store.node(conn, exp, node_id)))
 
     def _editable(self, conn, exp, node_id, *, goal=False):
         row = self.store.node(conn, exp, node_id, lock=True)
-        if row["kind"] in ("intent", "fact") and self.store.managed_document(conn, exp, [node_id]):
-            raise Conflict("protected document record")
+        if row["kind"] in ("goal", "intent", "fact") and self.store.managed_document(conn, exp, [node_id]):
+            raise Conflict("protected managed record")
         if goal and row["kind"] != "goal":
             raise TaskNotFound("goal not found")
         if row["state"] == "origin" or row["kind"] == "finding":
@@ -182,77 +197,6 @@ class ExplorationService:
     @validate_call
     def delete_node(self, task_id: PositiveID, node_id: PositiveID):
         self._delete(task_id, node_id)
-
-    def goal_batch_in(self, conn, task_id, run_id, exp, source, input_id):
-        """本运行的内部回执与整组开放目标必须完全对应，普通节点不能自证来源。"""
-        current = self.store.exploration(conn, task_id, lock=True)
-        if current["id"] != exp or current["status"] != "open":
-            raise Conflict("invalid exploration")
-        roots, rows, receipts = self.store.goal_batch(conn, exp)
-        if len(roots) != 1:
-            raise Conflict("invalid origin")
-        root = roots[0]["id"]
-        if not rows and not receipts:
-            return root, (), None
-        if len(receipts) != 1 or not 1 <= len(rows) <= 8:
-            raise Conflict("existing_goals_review")
-        meta = receipts[0]["metadata"]
-        ids = [r["id"] for r in rows]
-        if (meta.get("task_id") != task_id or meta.get("run_id") != run_id
-                or meta.get("source") != source or meta.get("input_id") != input_id
-                or meta.get("origin_id") != root or meta.get("ids") != ids
-                or meta.get("versions") != [r["content_version"] for r in rows]
-                or meta.get("digest") != self._goal_digest(rows)
-                or not meta.get("request_id")
-                or self.store.spawned_goals(conn, exp, root, ids) != ids):
-            raise Conflict("existing_goals_review")
-        for ordinal, row in enumerate(rows, 1):
-            payload = row["payload"]
-            if (row["state"] != "open" or row["origin"] != ("mock" if source == "mock" else "goals")
-                    or payload["ordinal"] != ordinal or payload["run_id"] != run_id
-                    or payload["request_id"] != meta["request_id"] or payload["source"] != source):
-                raise Conflict("existing_goals_review")
-        return root, tuple(rows), meta
-
-    @staticmethod
-    def _goal_digest(rows):
-        import json
-        from hashlib import sha256
-        data = json.dumps([r["payload"] for r in rows], sort_keys=True, ensure_ascii=False)
-        return sha256(data.encode()).hexdigest()
-
-    def initialize_goals_in(self, conn, task_id, run_id, exp, source, input_id, root, items,
-                            request_id, version, usage):
-        """沿用上层运行事务。失败由调用方整批回滚，禁止借用人工新增入口。"""
-        if source not in ("mock", "openai") or not 1 <= len(items) <= 8:
-            raise InvalidConfiguration("invalid goal batch")
-        with self._write(task_id, conn) as (_, actual):
-            if actual != exp:
-                raise Conflict("wrong exploration")
-            current, existing, _ = self.goal_batch_in(conn, task_id, run_id, exp, source, input_id)
-            if current != root or existing:
-                raise Conflict("existing_goals_review")
-            nodes = []
-            for ordinal, item in enumerate(items, 1):
-                goal = GoalWrite(text=item["text"], vulnclass=item["vulnclass"])
-                payload = dict(goal.payload(), ordinal=ordinal, category=item["category"],
-                               source=source, run_id=run_id, request_id=request_id, template_version=version)
-                nodes.append(NodeWrite(kind="goal", state="open", payload=payload,
-                                       origin="mock" if source == "mock" else "goals"))
-            rows = []
-            for node in nodes:
-                row = self._insert(conn, exp, node)
-                rows.append(row)
-                self.add_edge(task_id, EdgeWrite(src_id=root, dst_id=row["id"], rel="spawns"), conn=conn)
-            meta = dict(task_id=task_id, run_id=run_id, source=source, input_id=input_id,
-                        origin_id=root, ids=[row["id"] for row in rows], template_version=version,
-                        versions=[row["content_version"] for row in rows], digest=self._goal_digest(rows),
-                        request_id=request_id, usage=usage)
-            self.store.log_activity(conn, exp, "goals_initialized", "目标初始化已提交", metadata=meta)
-            _, saved, receipt = self.goal_batch_in(conn, task_id, run_id, exp, source, input_id)
-            if receipt != meta:
-                raise Conflict("goal receipt mismatch")
-            return saved
 
     @validate_call
     def list_goals(self, task_id: PositiveID):
@@ -319,7 +263,7 @@ class ExplorationService:
         with self._read() as conn:
             current = self.store.exploration(conn, task_id)
             graph = self.store.exploration_graph(conn, current["id"])
-            graph["nodes"] = [node_record(row) for row in graph["nodes"]]
+            graph["nodes"] = [public_node(node_record(row)) for row in graph["nodes"]]
             return {"exploration": current, **graph}
 
     @validate_call
@@ -343,7 +287,9 @@ class ExplorationService:
             current = self._current(conn, task, active)
             if not current:
                 return {"nodes": [], "edges": []}
-            return self.store.graph(conn, current, INHERITED)
+            result = self.store.graph(conn, current, INHERITED)
+            result["nodes"] = [public_node(node) for node in result.get("nodes", ())]
+            return result
 
     @validate_call
     def nodes_page(self, task: str | PositiveID = "", page: int = 1, size: int = 20, kind: Description = "",
@@ -356,7 +302,9 @@ class ExplorationService:
             current = self._current(conn, task, active)
             if not current:
                 return {"items": [], "total": 0, "page": page, "size": size, "edges": [], "refs": {}}
-            return self.store.nodes_page(conn, current, page, size, kinds, states, q, order)
+            result = self.store.nodes_page(conn, current, page, size, kinds, states, q, order)
+            result["items"] = [public_node(node) for node in result.get("items", ())]
+            return result
 
     @validate_call
     def asset_references(self, task_id: PositiveID, asset_id: PositiveID):
@@ -369,7 +317,7 @@ class ExplorationService:
         with self._read() as conn:
             exp = require_task(conn, task_id)["exploration_id"]
             rows = self.store.read_page(conn, "exploration_nodes", exp, after_id, limit)
-            return [node_record(row) for row in rows]
+            return [public_node(node_record(row)) for row in rows]
 
     @validate_call
     def list_edges(self, task_id: PositiveID, offset: Cursor = 0, limit: Limit = 50):
@@ -429,7 +377,13 @@ class ExplorationService:
     def list_activity(self, task_id: PositiveID, after_id: Cursor = 0, limit: Limit = 50):
         with self._read() as conn:
             exp = require_task(conn, task_id)["exploration_id"]
-            return self.store.read_page(conn, "activity", exp, after_id, limit)
+            rows = self.store.read_page(conn, "activity", exp, after_id, limit)
+            sensitive = {"material_goal", "material_goals_initialized", "material_plan",
+                         "material_published", "material_result",
+                         "document_published", "document_result"}
+            return [{k: v for k, v in dict(row).items()
+                     if not (row["kind"] in sensitive and k in ("metadata", "detail"))}
+                    for row in rows]
 
     @validate_call
     def list_sessions(self, task_id: PositiveID, after_seq: Cursor = 0, limit: Limit = 50):
@@ -493,132 +447,3 @@ class ExplorationService:
             summary = "Evidence bound to finding"
             metadata["snapshot_id"] = binding["snapshot_id"]
         self.store.log_activity(conn, exp, kind, summary, node_id=node_id, detail=detail, metadata=metadata)
-
-    def planning_snapshot_in(self, conn, identity):
-        """只接受同一运行的内部回执，逐项检查节点、内容版本及完整关联。"""
-        exp = identity["exploration_id"]
-        task = require_task(conn, identity["task_id"], writable=True)
-        if task["exploration_id"] != exp or task["status"] != "running":
-            raise Conflict("inactive document task")
-        logs, progress, rows, edges = self.store.planning_rows(conn, exp)
-        if len(logs) > 64 or len(rows) > 6:
-            raise Conflict("document history overflow")
-        nodes = {row["id"]: row for row in rows}
-        plans, published, results = [], {}, {}
-        expected, marker = set(), False
-        for log in logs:
-            meta, kind = log["metadata"], log["kind"]
-            if meta["identity"] != identity:
-                raise Conflict("foreign document receipt")
-            if kind == "document_plan":
-                if meta["round"] != len(plans)+1:
-                    raise Conflict("invalid planning sequence")
-                plans.append((log["id"], meta))
-                continue
-            if kind == "document_marker":
-                if marker:
-                    raise Conflict("duplicate marker")
-                marker = True
-                continue
-            node = nodes.pop(log["node_id"], None)
-            item = meta["item"]
-            if (not node or node["origin"] != "mock" or node["payload"] != meta["payload"]
-                    or node["payload"]["key"] != item):
-                raise Conflict("invalid document node")
-            if kind == "document_published":
-                if item in published or node["kind"] != "intent":
-                    raise Conflict("invalid publication")
-                published[item] = node
-                expected.add((node["payload"]["goal_id"], "spawns", node["id"]))
-                for parent in node["payload"]["parents"]:
-                    expected.add((parent, "derived_from", node["id"]))
-            else:
-                if (item in results or item not in published or node["kind"] != "fact"
-                        or node["state"] != "confirmed" or node["content_version"] != 0
-                        or node["payload"]["intent_id"] != published[item]["id"]):
-                    raise Conflict("invalid document result")
-                results[item] = node
-                expected.add((published[item]["id"], "yields", node["id"]))
-        if nodes or expected != edges:
-            raise Conflict("invalid document graph")
-        work = []
-        for item, node in published.items():
-            state, version = ("done", 2) if item in results else ("open", 0)
-            if (node["state"], node["content_version"]) != (state, version):
-                raise Conflict("unconfirmed work")
-            work.append(node["id"])
-        if work != [i for _, m in plans for i in m["ids"]]:
-            raise Conflict("invalid batch")
-        last = plans[-1][1] if plans else None
-        if last and last["kind"] != "finish":
-            if (not progress or any(progress[k] != last[k] for k in ("state", "reason", "fingerprint", "failures"))
-                    or progress["next_check_at"] != (datetime.fromisoformat(last["next"]) if last["next"] else None)):
-                raise Conflict("invalid progress")
-        elif progress:
-            raise Conflict("unexpected progress")
-        return plans, published, results, marker
-
-    def commit_plan_in(self, conn, meta, items):
-        """整批写入沿用当前运行的连接。调用者已经锁定任务并核验目标。"""
-        identity = meta["identity"]
-        exp = identity["exploration_id"]
-        plans, published, _, _ = self.planning_snapshot_in(conn, identity)
-        if plans and plans[-1][1]["decision_id"] == meta["decision_id"]:
-            if {**plans[-1][1], "ids": []} != meta:
-                raise Conflict("conflicting replay")
-            return
-        if (len(plans)+1 != meta["round"] or bool(items) != (meta["kind"] == "dispatch")
-                or len(items) > 3 or any(m["decision_id"] == meta["decision_id"] for _, m in plans)):
-            raise Conflict("stale plan")
-        ids = []
-        for payload in items:
-            key = payload["key"]
-            if key in published:
-                raise Conflict("duplicate work")
-            node = self._insert(conn, exp, NodeWrite(kind="intent", state="open", origin="mock", payload=payload))
-            published[key] = node
-            ids.append(node["id"])
-            self.store.add_edge(conn, exp, EdgeWrite(src_id=payload["goal_id"], rel="spawns", dst_id=node["id"]))
-            for parent in payload["parents"]:
-                self.store.add_edge(conn, exp, EdgeWrite(src_id=parent, rel="derived_from", dst_id=node["id"]))
-            self.store.log_activity(conn, exp, "document_published", "合成文档工作登记", node_id=node["id"],
-                                    metadata=dict(identity=identity, item=key, payload=payload))
-        self.store.log_activity(conn, exp, "document_plan", "文档规划决定", metadata=dict(meta, ids=ids))
-        self.store.save_progress(conn, exp, meta)
-
-    def record_document_result_in(self, conn, identity, intent, result, *, receipt=None):
-        exp = identity["exploration_id"]
-        key = intent["payload"]["key"]
-        plans, published, _, _ = self.planning_snapshot_in(conn, identity)
-        current = self.store.node(conn, exp, intent["id"], lock=True)
-        if (not plans or intent["id"] not in plans[-1][1]["ids"] or published.get(key) != intent
-                or current["state"] != "open"):
-            raise Conflict("invalid document work")
-        running = self._patch(conn, current, NodePatch(state="running"))
-        payload = dict(key=key, intent_id=intent["id"], source="mock", result=result,
-                       run_id=identity["run_id"])
-        if (intent["payload"]["version"] == "document-v2") != (receipt is not None):
-            raise Conflict("document receipt version")
-        anchors = [receipt["asset"]] if receipt else []
-        fact = self._insert(conn, exp, NodeWrite(kind="fact", state="confirmed", origin="mock",
-                                                 payload=payload, anchor_asset_ids=anchors))
-        self.store.add_edge(conn, exp, EdgeWrite(src_id=intent["id"], rel="yields", dst_id=fact["id"]))
-        self._patch(conn, running, NodePatch(state="done"))
-        metadata = dict(identity=identity, item=key, payload=payload)
-        if receipt:
-            metadata["receipt"] = receipt
-        self.store.log_activity(conn, exp, "document_result", "合成文档核对结果", node_id=fact["id"],
-                                metadata=metadata)
-        return fact["id"]
-
-    def document_receipt_in(self, conn, identity, fact_id):
-        # 调用方已在当前运行事务中核对完整发布记录与边集。
-        rows = self.store.document_receipt(conn, identity["exploration_id"], identity["task_id"], fact_id)
-        if len(rows) != 1 or not rows[0]["receipt"]:
-            raise Conflict("missing document receipt")
-        return rows[0]
-
-    def document_marker_in(self, conn, identity):
-        if not self.planning_snapshot_in(conn, identity)[3]:
-            self.store.log_activity(conn, identity["exploration_id"], "document_marker",
-                                    "本地样本文档版本已核对", metadata=dict(identity=identity))

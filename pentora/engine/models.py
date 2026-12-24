@@ -22,8 +22,11 @@ class EngineConfig:
 @dataclass(frozen=True)
 class EngineEvent:
     run_id: int
-    kind: Literal["start", "wake", "batch_finished", "recheck"]
+    kind: Literal["start", "wake", "batch_finished", "recheck",
+                  "planning_recovery", "worker_result"]
     work_id: int | None = None
+    detail: str = ""
+    evidence_id: int | None = None
     at: float = field(default_factory=monotonic)
 
 
@@ -82,7 +85,9 @@ class Components:
     planner: PlannerAgent
     worker: WorkerAgent
     multi_round: bool = False
-    document_checkpoints: bool = False
+    checkpointed_worker: bool = False
+    # ARTEX 风格调度：Engine 持有 Planner 轮次、claim 与 Worker 槽位。
+    artex: bool = False
 
 
 @dataclass(frozen=True)
