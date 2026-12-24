@@ -500,7 +500,7 @@ class ExplorationStore:
     def managed_document(self, conn, exp, ids):
         return conn.execute(
             """SELECT 1 FROM activity WHERE exploration_id=%s AND node_id=ANY(%s::bigint[])
-               AND kind IN ('document_published','document_result') LIMIT 1""", (exp, ids)
+               AND kind IN ('material_goal','material_published','material_result','document_published','document_result') LIMIT 1""", (exp, ids)
         ).fetchone() is not None
 
     def document_receipt(self, conn, exp, task_id, fact_id):

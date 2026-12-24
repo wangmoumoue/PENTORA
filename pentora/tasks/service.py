@@ -59,7 +59,14 @@ class TaskService:
             current = self._config(conn, task)
             if not set(original.scope) <= set(current.scope) or original.constraints != current.constraints:
                 raise UnauthorizedScope("run authorization changed")
-            yield conn, original
+            try:
+                yield conn, original
+            except BaseException:
+                raise
+            # 提交前再次核验，撤销先完成时整项回滚。
+            current = self._config(conn, self.repo.get(conn, task_id))
+            if not set(original.scope) <= set(current.scope) or original.constraints != current.constraints:
+                raise UnauthorizedScope("run authorization changed")
 
     def goal_inputs_in(self, conn, task_id, run_id, exploration_id, config):
         """仅在 run_transaction 持有当前任务锁时提取经复核的运行输入。"""
@@ -94,7 +101,15 @@ class TaskService:
     def history(self, task_id, after_id, limit, *, timeline=False):
         with self.repo.transaction() as conn:
             read = self.repo.timeline if timeline else self.repo.history
-            return read(conn, self.repo.get(conn, task_id), after_id, limit)
+            rows = read(conn, self.repo.get(conn, task_id), after_id, limit)
+            if not timeline:
+                return rows
+            sensitive = {"material_goal", "material_goals_initialized", "material_plan",
+                         "material_published", "material_result",
+                         "document_published", "document_result"}
+            return [{k: v for k, v in dict(row).items()
+                     if not (row["kind"] in sensitive and k in ("metadata", "detail"))}
+                    for row in rows]
 
     # 拒绝原因单独提交，避免被业务事务回滚。
     @contextmanager

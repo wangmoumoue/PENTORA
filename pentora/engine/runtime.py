@@ -8,6 +8,25 @@ from time import monotonic
 from .models import AuthorizationRevoked, CheckResult, Components, EngineConfig, EngineEvent, EngineResult, PlanDecision
 
 
+def _loop_error(exc):
+    name = type(exc).__name__
+    if name == "LLMError":
+        return "llm_" + str(getattr(exc, "code", "unknown"))
+    if name == "MaterialError":
+        return "material_" + str(getattr(exc, "code", "unknown"))
+    if name in ("TimeoutError", "asyncio.TimeoutError"):
+        return "timeout"
+    if name == "AuthorizationRevoked":
+        return "authorization_revoked"
+    if name == "Conflict":
+        return "conflict"
+    if name == "RuleError":
+        return "rule_error"
+    if name == "RuntimeError":
+        return "runtime"
+    return "loop_failed"
+
+
 @dataclass
 class WorkExecution:
     work_id: int
@@ -95,7 +114,7 @@ class EngineRuntime:
             for handle in self.loop_handles:
                 if not handle.cancelled() and handle.exception() is not None:
                     # 区分原始执行异常与收到退出信号后清理资源的异常。
-                    self.error = "cleanup_failed" if handle in pending else "loop_failed"
+                    self.error = "cleanup_failed" if handle in pending else _loop_error(handle.exception())
                     self.outcome = "failed"
                     if handle in pending:
                         break
@@ -106,9 +125,17 @@ class EngineRuntime:
         handle.add_done_callback(self._ended)
 
     def _ended(self, handle):
-        if not self.ending.is_set():
-            self.error = "loop_failed"
-            self.finish("failed")
+        if self.ending.is_set():
+            return
+        if handle.cancelled():
+            self.error = "cancelled"
+        else:
+            try:
+                exc = handle.exception()
+            except asyncio.CancelledError:
+                exc = None
+            self.error = _loop_error(exc if exc is not None else RuntimeError("loop exited"))
+        self.finish("failed")
 
     def finish(self, outcome):
         if self.ending.is_set():
