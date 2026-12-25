@@ -566,6 +566,27 @@ class ArtexRepository:
         return {"goal": task["goal"] if task else "", "description": task["description"] if task else "",
                 "constraints": [{"kind": r["kind"], "text": r["text"]} for r in rows]}
 
+    def node_details(self, ids, limit: int = 10):
+        """Planner 按需读取指定节点详情；只返回当前任务内的节点。"""
+        clean = []
+        for value in ids or []:
+            if type(value) is int and value > 0 and value not in clean:
+                clean.append(value)
+        if not clean or len(clean) > limit:
+            raise ArtexError("invalid_node_detail_request")
+        with self.database.connect() as conn:
+            rows = conn.execute(
+                "SELECT id,kind,state,payload,priority,blocked_reason FROM exploration_nodes "
+                "WHERE exploration_id=%s AND id=ANY(%s::bigint[]) ORDER BY id",
+                (self.exploration_id, clean),
+            ).fetchall()
+        return [{"node_id": r["id"], "kind": r["kind"], "state": r["state"],
+                 "summary": str((r["payload"] or {}).get("summary")
+                                or (r["payload"] or {}).get("text", "")),
+                 "priority": r["priority"],
+                 "blocked_reason": str(r.get("blocked_reason") or ""),
+                 "payload": r["payload"] or {}} for r in rows]
+
     def planning_history_page(self, offset: int = 0, limit: int = 50, query: str = ""):
         """Planner 历史分页/关键词检索入口；不受近期快照窗口限制。"""
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 200:

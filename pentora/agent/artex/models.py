@@ -51,6 +51,7 @@ class PlannerDraft(_Draft):
     todos: Annotated[list[TodoDraft], Field(max_length=32)]
     history_query: Annotated[str, StringConstraints(max_length=200)]
     history_offset: Annotated[int, Field(ge=0, le=1000000)]
+    detail_node_ids: Annotated[list[int], Field(max_length=10)]
 
 
 class WorkerAnswerDraft(_Draft):

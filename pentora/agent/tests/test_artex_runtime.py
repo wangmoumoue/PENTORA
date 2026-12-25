@@ -51,12 +51,12 @@ def _provider_factory():
                         decision="progress", done=True, intents=[], proofs=[
                             GoalProofDraft(goal_id=open_goals[0]["goal_id"],
                                            evidence_id=facts[0]["fact_id"], reason="fact 已核验")
-                        ], wait=WaitDraft(prerequisite_ids=[], reason=""), reason="prove", todos=[], history_query="", history_offset=0)
+                        ], wait=WaitDraft(prerequisite_ids=[], reason=""), reason="prove", todos=[], history_query="", history_offset=0, detail_node_ids=[])
                 else:
                     draft = PlannerDraft(
                         decision="progress", done=True, intents=[
                             IntentDraft(summary="核对合成材料", priority=5, parent_ids=[], asset_ids=[])
-                        ], proofs=[], wait=WaitDraft(prerequisite_ids=[], reason=""), reason="dispatch", todos=[], history_query="", history_offset=0)
+                        ], proofs=[], wait=WaitDraft(prerequisite_ids=[], reason=""), reason="dispatch", todos=[], history_query="", history_offset=0, detail_node_ids=[])
                 text = json.dumps(draft.model_dump(mode="json"), ensure_ascii=False)
             else:
                 user = json.loads(request.messages[-1].content)
@@ -789,7 +789,7 @@ def test_wait_prerequisite_semantics(database_dsn):
         def wait(ids):
             return PlannerDraft(decision="wait", done=True, intents=[], proofs=[],
                                 wait=WaitDraft(prerequisite_ids=ids, reason="等待前置"),
-                                reason="", todos=[], history_query="", history_offset=0)
+                                reason="", todos=[], history_query="", history_offset=0, detail_node_ids=[])
         repo.apply_plan(wait([n_future]))
         repo.apply_plan(wait([n_paused]))
         repo.apply_plan(wait([n_fact]))
@@ -835,8 +835,13 @@ def test_scheduled_intent_is_not_claimable_until_due(database_dsn):
         assert repo.claim_next("owner-test") is None
         delay = repo.next_work_delay()
         assert delay is not None and 0 < delay <= 2.0
-        sleep(2.2)
-        item = repo.claim_next("owner-test")
+        item = None
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            item = repo.claim_next("owner-test")
+            if item is not None:
+                break
+            sleep(0.05)
         assert item is not None and item.summary == "未来工作"
 
 
@@ -852,7 +857,7 @@ def test_engine_wakes_scheduled_intent_when_due(database_dsn):
             if request.output is PlannerDraft:
                 draft = PlannerDraft(decision="progress", done=True, intents=[], proofs=[],
                                      wait=WaitDraft(prerequisite_ids=[], reason=""),
-                                     reason="等待定时工作", todos=[], history_query="", history_offset=0)
+                                     reason="等待定时工作", todos=[], history_query="", history_offset=0, detail_node_ids=[])
                 return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
                               "stop", TokenUsage(1, 1), p.config.model)
             return await original(key, request, schema)
@@ -1020,7 +1025,7 @@ def test_malformed_schedule_rejected_without_crash(database_dsn):
             repo.apply_plan(PlannerDraft(
                 decision="wait", done=True, intents=[], proofs=[],
                 wait=WaitDraft(prerequisite_ids=[node["id"]], reason="规范化后合法"),
-                reason="", todos=[], history_query="", history_offset=0))
+                reason="", todos=[], history_query="", history_offset=0, detail_node_ids=[]))
         # 写入层拒绝无时区时间。
         with pytest.raises(InvalidConfiguration):
             app.state.exploration.create_node(
@@ -1046,7 +1051,7 @@ def test_malformed_schedule_rejected_without_crash(database_dsn):
         with pytest.raises(ArtexError):
             repo.apply_plan(PlannerDraft(
                 decision="wait", done=True, intents=[], proofs=[],
-                wait=WaitDraft(prerequisite_ids=[legacy], reason="异常存量"), reason="", todos=[], history_query="", history_offset=0))
+                wait=WaitDraft(prerequisite_ids=[legacy], reason="异常存量"), reason="", todos=[], history_query="", history_offset=0, detail_node_ids=[]))
         item = repo.claim_next("owner-test")
         assert item is None
 
@@ -1167,7 +1172,7 @@ def test_planning_review_pauses_instead_of_failing(database_dsn):
         async def send(key, request, schema):
             draft = PlannerDraft(decision="review", done=True, intents=[], proofs=[],
                                  wait=WaitDraft(prerequisite_ids=[], reason=""),
-                                 reason="需要人工确认范围", todos=[], history_query="", history_offset=0)
+                                 reason="需要人工确认范围", todos=[], history_query="", history_offset=0, detail_node_ids=[])
             return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
                           "stop", TokenUsage(1, 1), p.config.model)
         p._send = send
@@ -1352,21 +1357,25 @@ def test_long_task_history_stays_within_context_limit(database_dsn):
                                payload={"summary": f"{long_text}-intent-{i}"}, origin="planner"))
         repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
         calls = []
+        prompts = []
+        todos_payload = [TodoDraft(id=f"t{i}", text=f"长任务待办事项{i}-" + "核对记录" * 20,
+                                   done=False, status="pending") for i in range(32)]
 
         def factory(profile, request_id):
             p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
             async def send(key, request, schema):
                 calls.append(key)
+                prompts.append(json.loads(request.messages[-1].content))
                 if len(calls) == 1:
                     draft = PlannerDraft(decision="progress", done=False, intents=[], proofs=[],
                                          wait=WaitDraft(prerequisite_ids=[], reason=""),
-                                         reason="继续规划", todos=[],
-                                         history_query="", history_offset=0)
+                                         reason="继续规划", todos=todos_payload,
+                                         history_query="", history_offset=0, detail_node_ids=[])
                 else:
                     draft = PlannerDraft(decision="review", done=True, intents=[], proofs=[],
                                          wait=WaitDraft(prerequisite_ids=[], reason=""),
-                                         reason="上下文可读", todos=[],
-                                         history_query="", history_offset=0)
+                                         reason="上下文可读", todos=todos_payload,
+                                         history_query="", history_offset=0, detail_node_ids=[])
                 return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
                               "stop", TokenUsage(1, 1), p.config.model)
             p._send = send
@@ -1375,6 +1384,12 @@ def test_long_task_history_stays_within_context_limit(database_dsn):
         result = asyncio.run(planner.plan_round((TriggerEvent("start"),)))
         assert result.kind == "review"
         assert len(calls) == 2
+        assert all(p["_context"]["used_bytes"] <= p["_context"]["budget_bytes"] for p in prompts)
+        # 上一轮返回的 Todo 已变成本地 dict；下一轮仍必须完整、无损地提供给模型。
+        assert prompts[0]["todos"] == []
+        assert len(prompts[1]["todos"]) == 32
+        assert [t["id"] for t in prompts[1]["todos"]] == [f"t{i}" for i in range(32)]
+        assert prompts[1]["todos"][0]["text"] == todos_payload[0].text
 
 
 def test_prove_goal_rejects_fact_without_activity_provenance(database_dsn):
@@ -1398,3 +1413,25 @@ def test_prove_goal_rejects_fact_without_activity_provenance(database_dsn):
         with pytest.raises(ArtexError):
             repo.prove_goal(goal["id"], fact["id"], "没有 activity 绑定")
         assert repo.goals_met() is False
+
+
+def test_core_context_assembler_compresses_then_drops():
+    from pentora.agent.core.context_assembly import ContextAssembler, ContextSection
+    sections = [
+        ContextSection("essential", 0, ({"x": "重要"},), essential=True),
+        ContextSection("high", 10, ({"text": "长文本" * 40}, {"text": "短"},)),
+        ContextSection("low", 30, ({"text": "低优先级" * 60}, {})),
+    ]
+    result = ContextAssembler(500).build(sections, reserve=0)
+    assert result.stats["used_bytes"] <= result.stats["budget_bytes"]
+    assert result.payload["essential"] == {"x": "重要"}
+    assert result.payload["_context"]["compression"].get("low") == 1 or "low" in result.payload["_context"]["dropped"]
+    # 高优先级(10)必须先于低优先级(30)保留；低优先级先被压缩/丢弃。
+    assert "high" not in result.payload["_context"]["dropped"]
+
+
+def test_core_context_assembler_essential_overflow_is_controlled():
+    from pentora.agent.core.context_assembly import ContextAssembler, ContextBudgetError, ContextSection
+    sections = [ContextSection("essential", 0, ({"text": "x" * 1000},), essential=True)]
+    with pytest.raises(ContextBudgetError):
+        ContextAssembler(300).build(sections, reserve=0)
