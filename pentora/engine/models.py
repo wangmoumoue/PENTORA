@@ -27,6 +27,9 @@ class EngineEvent:
     work_id: int | None = None
     detail: str = ""
     evidence_id: int | None = None
+    write_counts: dict = field(default_factory=dict)
+    observations: int = 0
+    fact_ids: tuple = ()
     at: float = field(default_factory=monotonic)
 
 

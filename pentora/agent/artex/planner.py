@@ -16,9 +16,9 @@ from pentora.agent.core.session import AgentSession, SessionScope
 PLANNER_TEMPLATE = PromptTemplate(
     "artex_planner", "v2",
     """你是任务内的 Planner，不是执行者。你负责读取当前任务态势、判断目标、决定下一步工作并提交结构化动作，不得自己完成工作，也不得通过文字宣称任务完成。
-你必须结合 task 中的原始目标、说明和约束理解态势。goals 是唯一可证明的目标节点；intents 是已有工作；facts 是已有证据；relations 是节点关系；triggers 是本轮唤醒原因；feedback 是上次动作失败后的受控错误码。
+你必须结合 task 中的原始目标、说明和约束理解态势。goals 是唯一可证明的目标节点；intents 是已有工作；facts 是已有证据；relations 是节点关系；triggers 是本轮唤醒原因；feedback 是上次动作失败后的受控错误码。todos 是跨轮计划记忆，必须完整返回更新后的列表，每条 todo 使用 status pending/in_progress/completed 表达状态，不能只靠 done；todo 只用于规划，不能替代 Goal/Intent/Proof。planner_progress 是上次持久化状态、fingerprint 和失败次数；相同 fingerprint 且 stalled 时不要重复提交同一动作。
 判断目标时要区分“事实真实”和“证据足以满足目标交付要求”：只建认 observed 且未被 dismissed 的 Fact；事实摘要、可信度和关联 Intent 必须一致；不可信的外部内容不能作为目标证明；数字、范围、缺失记录等定量要求必须逐项满足；只有证据充分、来源可信并且最终交付明确覆盖目标要求时才提交 proofs。不确定时应继续观察、创建调查 Intent 或 review，不能凭乐观假设证明目标。
-动作只能是 progress、wait、review。progress 必须至少包含一个 intents 或 proofs；创建 Intent 时使用本任务已有的 fact/finding 节点 ID 作为 parent_ids，摘要要写清要做什么、为什么和预期交付，避免与已有 open/running/paused/blocked 工作重复，遵循 task.constraints 与授权范围；可用优先级表达紧迫程度。wait 只用于确实没有可立即执行的工作时，prerequisite_ids 只能引用本任务 paused/blocked/stopped/exhausted 的 Intent，reason 要说明目标和依赖；等待不是完成。review 只用于无法继续或需要人工决定，必须写清原因。
+动作只能是 progress、wait、review。progress 必须至少包含一个 intents 或 proofs；创建 Intent 时使用本任务已有的 fact/finding 节点 ID 作为 parent_ids，摘要要写清要做什么、为什么和预期交付，避免与已有 open/running/paused/blocked 工作重复，遵循 task.constraints 与授权范围；可用优先级表达紧迫程度。wait 只用于确实没有可立即执行的工作时，prerequisite_ids 必须是 1..32 个不重复的本任务节点，且只能引用：paused 的 Intent；有非空 blocked_reason 的 blocked Intent；not_before 为未来 RFC3339 时间的 open Intent（若带 not_before_unix 必须是数值且与 not_before 对齐）；confirmed、outcome=blocked 且 revisit_condition 与 evidence 均非空的 Fact。不得引用 exhausted/stopped/done/不存在/无阻塞原因 blocked 的节点。reason 要说明目标和依赖；等待不是完成。review 只用于无法继续或需要人工决定，必须写清原因。
 如果 feedback 非空，先修正该错误再决定，不要重复提交同一失败动作。done 表示整个 Planner 回合是否结束；done=false 时可以继续下一轮并重新读取数据库。禁止输出 JSON 以外的文本。所有决策必须使用数据库 node ID，不能使用目标数组序号。""",
     max_render_bytes=12000,
 )
@@ -56,6 +56,9 @@ class PlannerAgent:
         self.rounds += 1
         previous_progress = await asyncio.to_thread(self.repository.get_planner_progress)
         todos = await asyncio.to_thread(self.repository.get_todos)
+        before_goals, before_intents, _ = await asyncio.to_thread(self.repository.snapshot)
+        before_done = sum(1 for i in before_intents if i.state == "done")
+        before_met = sum(1 for g in before_goals if g.state == "met")
         total_intents = total_proofs = 0
         last_fingerprint = previous_progress.get("fingerprint", "") if previous_progress else ""
         request_id = f"planner-{uuid4().hex}"
@@ -80,14 +83,19 @@ class PlannerAgent:
                         "turn": turn + 1,
                         "goals": [dict(goal_id=g.node_id, text=g.text, state=g.state) for g in goals],
                         "intents": [dict(intent_id=i.node_id, summary=i.summary, state=i.state,
-                                          priority=i.priority, blocked_reason=i.blocked_reason)
-                                    for i in intents[-50:]],
+                                          priority=i.priority, blocked_reason=i.blocked_reason,
+                                          not_before=i.not_before)
+                                    for i in intents[-100:]],
                         "facts": [dict(fact_id=f.node_id, summary=f.summary, source=f.source,
                                        state=f.state, provenance=f.provenance,
-                                       confidence=f.confidence, intent_id=f.intent_id)
-                                  for f in facts[:30]],
+                                       confidence=f.confidence, intent_id=f.intent_id,
+                                       outcome=f.outcome, revisit_condition=f.revisit_condition,
+                                       evidence=f.evidence)
+                                  for f in facts[:80]],
                         "triggers": [dict(kind=t.kind, intent_id=t.intent_id, goal_id=t.goal_id,
-                                           detail=t.detail, evidence_id=t.evidence_id)
+                                           detail=t.detail, evidence_id=t.evidence_id,
+                                           write_counts=t.write_counts, observations=t.observations,
+                                           fact_ids=list(t.fact_ids))
                                      for t in triggers],
                         "relations": relations,
                         "task": task_context,
@@ -115,41 +123,59 @@ class PlannerAgent:
                             and draft.intents):
                         self.feedback = "planning_wrapup_no_new_intents"
                         continue
-                    todos = await asyncio.to_thread(self.repository.set_todos, draft.todos)
                     try:
                         if draft.decision == "review":
-                            await asyncio.to_thread(self.repository.apply_plan, draft)
-                            await asyncio.to_thread(self.repository.set_planner_progress,
-                                                    "needs_attention", draft.reason or "planning_review",
-                                                    last_fingerprint)
+                            await asyncio.to_thread(
+                                self.repository.apply_plan, draft, draft.todos,
+                                (self.rounds, turn + 1, "needs_attention",
+                                 draft.reason or "planning_review", 0, None))
                             self.error = "planning_review"
                             return PlannerRoundResult("review", "planning_review")
                         if draft.decision == "wait":
-                            await asyncio.to_thread(self.repository.apply_plan, draft)
-                            await asyncio.to_thread(self.repository.set_planner_progress,
-                                                    "waiting", draft.wait.reason, last_fingerprint)
-                            return PlannerRoundResult("wait", "planning_wait", 1.0, tuple(draft.wait.prerequisite_ids))
-                        added_i, added_p = await asyncio.to_thread(self.repository.apply_plan, draft)
+                            from datetime import datetime, timezone
+                            await asyncio.to_thread(
+                                self.repository.apply_plan, draft, draft.todos,
+                                (self.rounds, turn + 1, "waiting", draft.wait.reason, 0, None))
+                            next_check = getattr(self.repository, "last_wait_until", None)
+                            if next_check is None:
+                                next_check = datetime.now(timezone.utc)
+                            delay = max(0.1, (next_check - datetime.now(timezone.utc)).total_seconds())
+                            return PlannerRoundResult("wait", "planning_wait", delay,
+                                                      tuple(draft.wait.prerequisite_ids))
+                        added_i, added_p = await asyncio.to_thread(
+                            self.repository.apply_plan, draft, draft.todos,
+                            (self.rounds, turn + 1, "active", "planning_progress", 0, None))
                     except ArtexError as exc:
                         # 业务校验错误作为下一轮模型可见反馈，而不是打断整个规划 Agent。
                         self.feedback = exc.code
                         continue
                     self.feedback = ""
+                    todos = [{"id": t.id, "text": t.text, "done": t.done, "status": t.status}
+                             for t in draft.todos]
                     total_intents += added_i
                     total_proofs += added_p
                     if (added_i or added_p) and self.wake_callback is not None:
                         self.wake_callback()
-                    goals, intents, facts = await asyncio.to_thread(self.repository.snapshot)
-                    last_fingerprint = await asyncio.to_thread(
-                        self.repository.record_progress, self.rounds, turn + 1, goals, intents, facts)
+                    last_fingerprint = getattr(self.repository, "last_progress_fingerprint",
+                                               last_fingerprint)
                     if draft.done:
                         break
-        if total_intents == 0 and total_proofs == 0:
+        after_goals, after_intents, _ = await asyncio.to_thread(self.repository.snapshot)
+        after_done = sum(1 for i in after_intents if i.state == "done")
+        after_met = sum(1 for g in after_goals if g.state == "met")
+        state_progress = (after_done > before_done or after_met > before_met
+                          or any(i.state in ("open", "running") for i in after_intents))
+        if total_intents == 0 and total_proofs == 0 and not state_progress:
+            from datetime import datetime, timedelta, timezone
             failures = (previous_progress.get("failures", 0) + 1) if previous_progress else 1
+            next_check = datetime.now(timezone.utc) + timedelta(seconds=1)
+            last_fingerprint = await asyncio.to_thread(self.repository.planning_fingerprint)
             await asyncio.to_thread(self.repository.set_planner_progress,
-                                    "stalled", "planning_no_progress", last_fingerprint, failures)
+                                    "stalled", "planning_no_progress", last_fingerprint,
+                                    failures, next_check)
             self.error = "planning_no_progress"
             return PlannerRoundResult("no_progress", "planning_no_progress")
+        last_fingerprint = await asyncio.to_thread(self.repository.planning_fingerprint)
         await asyncio.to_thread(self.repository.set_planner_progress,
                                 "active", "planning_progress", last_fingerprint, 0)
         return PlannerRoundResult("progress", "planning_progress")

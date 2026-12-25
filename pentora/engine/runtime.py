@@ -317,6 +317,39 @@ class EngineRuntime:
                         self.finish("failed")
                         return
                     goals_ready = True
+                # 从进度查询、事件聚合到 plan_round 都属于规划临界区。
+                self.planning = True
+                # 相同规划输入且处于 stalled：等待事件或 next_check_at，避免空转消耗模型预算。
+                try:
+                    progress = await asyncio.to_thread(repo.get_planner_progress)
+                    if (progress and progress.get("state") in ("stalled", "retrying", "waiting")
+                            and event.kind in ("recheck", "planning_recovery")):
+                        fp = await asyncio.to_thread(repo.planning_fingerprint)
+                        if progress.get("fingerprint") == fp:
+                            has_work = await asyncio.to_thread(repo.has_work)
+                            timeout = 0.5
+                            if not has_work:
+                                from datetime import datetime, timezone
+                                raw = progress.get("next_check_at")
+                                due = datetime.fromisoformat(raw) if raw else None
+                                if due is None:
+                                    timeout = 0.5
+                                else:
+                                    if due.tzinfo is None:
+                                        due = due.replace(tzinfo=timezone.utc)
+                                    timeout = max(0.0, (due - datetime.now(timezone.utc)).total_seconds())
+                            if timeout > 0:
+                                try:
+                                    event = await asyncio.wait_for(self.event_queue.get(),
+                                                                   timeout=min(timeout, 0.5))
+                                except TimeoutError:
+                                    event = EngineEvent(self.run_id, "recheck")
+                                    self.planning = False
+                                    self._check_pause()
+                                    continue
+                except Exception:
+                    # 进度读取失败不能阻断正常规划；回到原有 Planner 路径。
+                    pass
                 # 聚合同一时刻到达的多个 Worker 结果，避免重复唤醒重复规划。
                 events = [event]
                 await asyncio.sleep(0)
@@ -331,8 +364,11 @@ class EngineRuntime:
                         self.finish("completed")
                         return
                     from pentora.agent.artex.models import TriggerEvent
-                    triggers = tuple(TriggerEvent(e.kind, intent_id=e.work_id, detail=e.detail,
-                                                  evidence_id=e.evidence_id) for e in events)
+                    triggers = tuple(TriggerEvent(
+                        e.kind, intent_id=e.work_id, detail=e.detail, evidence_id=e.evidence_id,
+                        write_counts=getattr(e, "write_counts", {}) or {},
+                        observations=getattr(e, "observations", 0),
+                        fact_ids=tuple(getattr(e, "fact_ids", ()))) for e in events)
                     result = await planner.plan_round(triggers)
                 finally:
                     self.planning = False
@@ -424,7 +460,16 @@ class EngineRuntime:
                 self.artex_claiming -= 1
                 self._check_pause()
             if item is None:
-                await self.artex_wake.wait()
+                delay = await asyncio.to_thread(repo.next_work_delay)
+                try:
+                    if delay is None:
+                        await self.artex_wake.wait()
+                    else:
+                        # 定时 Intent 没有外部事件也会到点自唤醒，避免 has_work 与 claim 之间漏调度。
+                        await asyncio.wait_for(self.artex_wake.wait(),
+                                               timeout=max(0.05, min(delay, 5.0)))
+                except TimeoutError:
+                    pass
                 continue
             stop_beat = asyncio.Event()
             worker_task = asyncio.current_task()
@@ -445,12 +490,20 @@ class EngineRuntime:
 
             beat = asyncio.create_task(heartbeat())
             result = None
+            interrupted = {}
             try:
                 await self._admit(verify=True, work=work)
                 result = await self.agents.worker.execute(item)
                 if result.state == "done":
                     self.completed += 1
-                    self.records += 1
+                if result is not None:
+                    writes = getattr(result, "write_counts", {}) or {}
+                    written = sum(int(writes.get(k, 0) or 0)
+                                  for k in ("facts", "findings", "assets"))
+                    if written:
+                        self.records += written
+                    elif result.state == "done":
+                        self.records += 1
             except asyncio.CancelledError:
                 if work.cancel_reason == "heartbeat_failed":
                     try:
@@ -462,6 +515,7 @@ class EngineRuntime:
                         self.error = "worker_settle_failed"
                         self.finish("failed")
                         return
+                    interrupted = await asyncio.to_thread(repo.latest_settlement, item.intent_id)
                 elif work.cancel_reason != "claim_lost":
                     # 停止/超时/授权撤销：释放 running + token，避免数据库残留。
                     try:
@@ -471,6 +525,7 @@ class EngineRuntime:
                         settled = False
                     if not settled:
                         self.error = "worker_settle_failed"
+                    interrupted = await asyncio.to_thread(repo.latest_settlement, item.intent_id)
                     # 运行结束的取消必须继续向上传播。
                     raise
             except Exception as exc:  # worker 失败不能悄悄变成完成
@@ -491,10 +546,16 @@ class EngineRuntime:
                 self.active_work.pop(item.intent_id, None)
                 self._check_pause()
                 if not self.ending.is_set():
+                    counts = (getattr(result, "write_counts", {}) if result is not None
+                              else interrupted.get("counts", {}) or {})
+                    observations = (getattr(result, "observations", 0) if result is not None
+                                    else (counts.get("observations", 0) if counts else 0))
                     self.event_queue.put_nowait(EngineEvent(
                         self.run_id, "worker_result", work_id=item.intent_id,
                         detail=result.reason_code if result is not None else "worker_interrupted",
-                        evidence_id=result.evidence_id if result is not None else None))
+                        evidence_id=result.evidence_id if result is not None else None,
+                        write_counts=counts, observations=observations,
+                        fact_ids=tuple(getattr(result, "fact_ids", ())) if result is not None else ()))
 
     async def _planner(self):
         if self.agents is None:

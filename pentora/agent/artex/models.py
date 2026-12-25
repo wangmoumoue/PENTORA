@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints, model_validator
 
 
 class _Draft(BaseModel):
@@ -32,6 +32,13 @@ class TodoDraft(_Draft):
     id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
     text: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
     done: bool
+    status: Literal["pending", "in_progress", "completed"]
+
+    @model_validator(mode="after")
+    def consistent_status(self):
+        if self.done != (self.status == "completed"):
+            raise ValueError("todo status mismatch")
+        return self
 
 
 class PlannerDraft(_Draft):
@@ -66,6 +73,7 @@ class IntentView:
     state: str
     priority: int
     blocked_reason: str = ""
+    not_before: str = ""
 
 
 @dataclass(frozen=True)
@@ -77,6 +85,9 @@ class FactView:
     provenance: str
     confidence: str
     intent_id: int | None = None
+    outcome: str = ""
+    revisit_condition: str = ""
+    evidence: str = ""
 
 
 @dataclass(frozen=True)
@@ -86,6 +97,9 @@ class TriggerEvent:
     goal_id: int | None = None
     detail: str = ""
     evidence_id: int | None = None
+    write_counts: dict = field(default_factory=dict)
+    observations: int = 0
+    fact_ids: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -111,6 +125,7 @@ class WorkerResult:
     reason_code: str = ""
     evidence_id: int | None = None
     observations: int = 0
+    observed: int = 0
     write_counts: dict = field(default_factory=dict)
     fact_ids: tuple[int, ...] = ()
 

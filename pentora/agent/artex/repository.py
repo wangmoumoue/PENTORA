@@ -32,45 +32,76 @@ class ArtexRepository:
 
     # ---- 读取 ----
 
-    def snapshot(self):
-        with self.database.connect() as conn:
-            goals = conn.execute(
-                "SELECT id,state,payload FROM exploration_nodes "
-                "WHERE exploration_id=%s AND kind='goal' ORDER BY id",
-                (self.exploration_id,),
-            ).fetchall()
-            intents = conn.execute(
-                "SELECT id,state,payload,priority,blocked_reason FROM exploration_nodes "
-                "WHERE exploration_id=%s AND kind='intent' ORDER BY id",
-                (self.exploration_id,),
-            ).fetchall()
-            facts = conn.execute(
-                "SELECT id,state,payload FROM exploration_nodes "
-                "WHERE exploration_id=%s AND kind='fact' AND state='confirmed' ORDER BY id DESC LIMIT 50",
-                (self.exploration_id,),
-            ).fetchall()
+    def _snapshot_conn(self, conn):
+        goals = conn.execute(
+            "SELECT id,state,payload FROM exploration_nodes "
+            "WHERE exploration_id=%s AND kind='goal' ORDER BY id",
+            (self.exploration_id,),
+        ).fetchall()
+        intents = conn.execute(
+            "SELECT id,state,payload,priority,blocked_reason FROM exploration_nodes "
+            "WHERE exploration_id=%s AND kind='intent' ORDER BY id",
+            (self.exploration_id,),
+        ).fetchall()
+        facts = conn.execute(
+            "SELECT id,state,payload FROM exploration_nodes "
+            "WHERE exploration_id=%s AND kind='fact' AND state='confirmed' ORDER BY id DESC LIMIT 50",
+            (self.exploration_id,),
+        ).fetchall()
         g = tuple(GoalView(r["id"], str(r["payload"].get("text", "")), r["state"]) for r in goals)
         i = tuple(IntentView(r["id"], str(r["payload"].get("summary", "")), r["state"], r["priority"],
-                             str(r.get("blocked_reason") or "")) for r in intents)
+                             str(r.get("blocked_reason") or ""),
+                             str(r["payload"].get("not_before", ""))) for r in intents)
         f = tuple(FactView(r["id"], str(r["payload"].get("summary", "")),
                            str(r["payload"].get("source", "")), r["state"],
                            str(r["payload"].get("provenance", "")),
                            str(r["payload"].get("confidence", "")),
-                           r["payload"].get("intent_id")) for r in facts)
+                           r["payload"].get("intent_id"),
+                           str(r["payload"].get("outcome", "")),
+                           str(r["payload"].get("revisit_condition", "")),
+                           str(r["payload"].get("evidence", ""))) for r in facts)
         return g, i, f
+
+    def snapshot(self):
+        with self.database.connect() as conn:
+            return self._snapshot_conn(conn)
 
     # ---- Planner 写 ----
 
-    def apply_plan(self, draft: PlannerDraft):
+    def _commit_plan_progress(self, conn, progress):
+        if progress is None:
+            return
+        round_no, turn_no, state, reason, failures, next_check = progress
+        if state == "waiting" and next_check is None:
+            next_check = getattr(self, "last_wait_until", None)
+        goals, intents, facts = self._snapshot_conn(conn)
+        fp = self._planning_fingerprint_conn(conn, goals, intents, facts)
+        self._log_progress(conn, round_no, turn_no, goals, intents, facts, fp)
+        conn.execute(
+            "INSERT INTO planner_progress(exploration_id,state,reason,fingerprint,failures,next_check_at,updated_at) "
+            "VALUES (%s,%s,%s,%s,%s,%s,now()) ON CONFLICT (exploration_id) DO UPDATE SET "
+            "state=EXCLUDED.state, reason=EXCLUDED.reason, fingerprint=EXCLUDED.fingerprint, "
+            "failures=EXCLUDED.failures, next_check_at=EXCLUDED.next_check_at, updated_at=now()",
+            (self.exploration_id, state, reason, fp, failures, next_check),
+        )
+        self.last_progress_fingerprint = fp
+
+    def apply_plan(self, draft: PlannerDraft, todos=None, progress=None):
         with self.database.connect() as conn:
             if draft.decision == "review":
                 self.store.log_activity(
                     conn, self.exploration_id, "planning_review",
                     "Planner 请求人工复核", metadata={"reason": draft.reason, "run_id": self.run_id},
                 )
+                if todos is not None:
+                    self._log_todos(conn, todos)
+                self._commit_plan_progress(conn, progress)
                 return 0, 0
             if draft.decision == "wait":
                 self._record_wait(conn, draft.wait)
+                if todos is not None:
+                    self._log_todos(conn, todos)
+                self._commit_plan_progress(conn, progress)
                 return 0, 0
             intents = 0
             proofs = 0
@@ -85,26 +116,46 @@ class ArtexRepository:
                 metadata={"run_id": self.run_id, "intents": intents, "proofs": proofs,
                           "reason": draft.reason},
             )
+            if todos is not None:
+                self._log_todos(conn, todos)
+            self._commit_plan_progress(conn, progress)
             return intents, proofs
 
-    def record_progress(self, round_no: int, turn_no: int, goals, intents, facts):
+    def _planning_fingerprint_conn(self, conn, goals, intents, facts):
         import hashlib
         import json
         body = {
-            "goals": [(g.node_id, g.state) for g in goals],
-            "intents": [(i.node_id, i.state) for i in intents],
-            "facts": [f.node_id for f in facts],
+            "goals": [(g.node_id, g.state, g.text) for g in goals],
+            "intents": [(i.node_id, i.state, i.summary, i.priority, i.blocked_reason, i.not_before)
+                        for i in intents],
+            "facts": [(f.node_id, f.state, f.summary, f.provenance, f.confidence, f.intent_id,
+                       f.outcome, f.revisit_condition, f.evidence) for f in facts],
+            "task": self._task_context_conn(conn),
         }
-        fingerprint = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+        return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    def _planning_fingerprint(self, goals, intents, facts):
         with self.database.connect() as conn:
-            self.store.log_activity(
-                conn, self.exploration_id, "planning_progress", "Planner 轮次进度",
-                metadata={"run_id": self.run_id, "round": round_no, "turn": turn_no,
-                          "fingerprint": fingerprint, "goal_count": len(goals),
-                          "open_goals": sum(1 for g in goals if g.state == "open"),
-                          "intent_count": len(intents), "fact_count": len(facts)},
-            )
+            return self._planning_fingerprint_conn(conn, goals, intents, facts)
+
+    def _log_progress(self, conn, round_no, turn_no, goals, intents, facts, fingerprint):
+        self.store.log_activity(
+            conn, self.exploration_id, "planning_progress", "Planner 轮次进度",
+            metadata={"run_id": self.run_id, "round": round_no, "turn": turn_no,
+                      "fingerprint": fingerprint, "goal_count": len(goals),
+                      "open_goals": sum(1 for g in goals if g.state == "open"),
+                      "intent_count": len(intents), "fact_count": len(facts)},
+        )
+
+    def record_progress(self, round_no: int, turn_no: int, goals, intents, facts):
+        with self.database.connect() as conn:
+            fingerprint = self._planning_fingerprint_conn(conn, goals, intents, facts)
+            self._log_progress(conn, round_no, turn_no, goals, intents, facts, fingerprint)
         return fingerprint
+
+    def planning_fingerprint(self):
+        goals, intents, facts = self.snapshot()
+        return self._planning_fingerprint(goals, intents, facts)
 
     def get_planner_progress(self):
         with self.database.connect() as conn:
@@ -176,23 +227,74 @@ class ArtexRepository:
         )
         return row["id"]
 
+    @staticmethod
+    def _wait_prerequisite(row, now):
+        """返回 (是否仍是有效等待条件, 未来到期时间)。注册与解除共用同一语义。"""
+        from datetime import datetime, timezone
+        kind, state = row["kind"], row["state"]
+        blocked = (row["blocked_reason"] or "").strip()
+        payload = row["payload"] or {}
+        if kind == "intent" and state == "paused":
+            return True, None
+        if kind == "intent" and state == "blocked" and blocked:
+            return True, None
+        if kind == "intent" and state == "open":
+            raw = payload.get("not_before")
+            if not raw:
+                return False, None
+            # ARTEX 规范化后必须同时有带时区时间与派生整数 Unix 时间戳。
+            if "not_before_unix" not in payload:
+                return False, None
+            value = payload.get("not_before_unix")
+            if isinstance(value, bool) or not isinstance(value, int):
+                return False, None
+            try:
+                due = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            except ValueError:
+                return False, None
+            if due.tzinfo is None or due.utcoffset() is None:
+                return False, None
+            expected = int(due.timestamp()) + (1 if due.microsecond else 0)
+            if value != expected:
+                return False, None
+            if due <= now:
+                return False, None
+            return True, due
+        if (kind == "fact" and state == "confirmed"
+                and payload.get("outcome") == "blocked"
+                and str(payload.get("revisit_condition", "")).strip()
+                and str(payload.get("evidence", "")).strip()):
+            return True, None
+        return False, None
+
     def _record_wait(self, conn, wait):
-        if not wait.prerequisite_ids or not wait.reason.strip():
+        from datetime import datetime, timedelta, timezone
+        if not wait.prerequisite_ids or not wait.reason.strip() or len(wait.prerequisite_ids) > 32:
             raise ArtexError("invalid_wait")
+        ids = list(wait.prerequisite_ids)
+        if len(set(ids)) != len(ids) or any(i <= 0 for i in ids):
+            raise ArtexError("invalid_wait")
+        now = datetime.now(timezone.utc)
+        next_check = now + timedelta(minutes=10)
         rows = conn.execute(
-            "SELECT id,kind,state FROM exploration_nodes WHERE exploration_id=%s AND id=ANY(%s::bigint[])",
-            (self.exploration_id, list(wait.prerequisite_ids)),
+            "SELECT id,kind,state,blocked_reason,payload FROM exploration_nodes "
+            "WHERE exploration_id=%s AND id=ANY(%s::bigint[])",
+            (self.exploration_id, ids),
         ).fetchall()
         found = {r["id"]: r for r in rows}
-        for pid in wait.prerequisite_ids:
-            row = found.get(pid)
-            if (row is None or row["kind"] != "intent"
-                    or row["state"] not in ("paused", "blocked", "stopped", "exhausted")):
+        if len(found) != len(ids):
+            raise ArtexError("invalid_wait")
+        for pid in ids:
+            valid, due = self._wait_prerequisite(found[pid], now)
+            if not valid:
                 raise ArtexError("invalid_wait")
+            if due is not None and due < next_check:
+                next_check = due
+        self.last_wait_until = next_check
         self.store.log_activity(
             conn, self.exploration_id, "planning_wait", "Planner 登记等待",
-            metadata={"run_id": self.run_id, "prerequisite_ids": list(wait.prerequisite_ids),
-                      "reason": wait.reason},
+            metadata={"run_id": self.run_id, "prerequisite_ids": ids,
+                      "reason": wait.reason, "next_check_at": next_check.isoformat()},
         )
 
     def prove_goal(self, goal_id: int, evidence_id: int, reason: str):
@@ -284,8 +386,16 @@ class ArtexRepository:
                           "output_digest": digest},
             )
 
-    def record_observation(self, intent_id: int, request: str, observation):
+    def record_observation(self, intent_id: int, request: str, observation, token: str | None = None):
         with self.database.connect() as conn:
+            if token is not None:
+                row = conn.execute(
+                    "SELECT id FROM exploration_nodes WHERE exploration_id=%s AND id=%s "
+                    "AND kind='intent' AND state='running' AND unclaim_token=%s",
+                    (self.exploration_id, intent_id, token)
+                ).fetchone()
+                if row is None:
+                    raise ArtexError("claim_lost")
             self.store.log_activity(
                 conn, self.exploration_id, "worker_observation", "Worker 观察记录",
                 node_id=intent_id,
@@ -334,14 +444,19 @@ class ArtexRepository:
     def wait_satisfied(self, ids) -> bool:
         if not ids:
             return False
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
         with self.database.connect() as conn:
             rows = conn.execute(
-                "SELECT id,state FROM exploration_nodes WHERE exploration_id=%s AND kind='intent' "
-                "AND id=ANY(%s::bigint[])", (self.exploration_id, list(ids))
+                "SELECT id,kind,state,blocked_reason,payload FROM exploration_nodes "
+                "WHERE exploration_id=%s AND id=ANY(%s::bigint[])",
+                (self.exploration_id, list(ids))
             ).fetchall()
-        if len(rows) != len(set(ids)):
+        found = {r["id"]: r for r in rows}
+        if len(found) != len(set(ids)):
             return True
-        return any(r["state"] not in ("paused", "blocked", "stopped", "exhausted") for r in rows)
+        # 只要任一前置条件已不再成立，就解除等待；与注册使用同一判定语义。
+        return any(not self._wait_prerequisite(found[i], now)[0] for i in ids)
 
     def abandon_goal(self, goal_id: int, reason: str = ""):
         with self.database.connect() as conn:
@@ -399,33 +514,51 @@ class ArtexRepository:
             )
         return tuple(ids)
 
-    def task_context(self):
-        with self.database.connect() as conn:
-            task = conn.execute(
+    def _task_context_conn(self, conn):
+        task = conn.execute(
                 "SELECT goal,description FROM tasks WHERE id=%s AND deleted_at IS NULL",
                 (self.task_id,)
             ).fetchone()
-            rows = conn.execute(
-                "SELECT kind,text FROM task_constraints WHERE exploration_id=%s ORDER BY id",
-                (self.exploration_id,)
-            ).fetchall()
+        rows = conn.execute(
+            "SELECT kind,text FROM task_constraints WHERE exploration_id=%s ORDER BY id",
+            (self.exploration_id,)
+        ).fetchall()
         return {"goal": task["goal"] if task else "", "description": task["description"] if task else "",
                 "constraints": [{"kind": r["kind"], "text": r["text"]} for r in rows]}
 
-    def record_budget_settlement(self, role: str, reason: str, usage: dict, counts: dict):
+    def task_context(self):
+        with self.database.connect() as conn:
+            return self._task_context_conn(conn)
+
+    def record_budget_settlement(self, role: str, reason: str, usage: dict, counts: dict,
+                                 intent_id: int | None = None):
         with self.database.connect() as conn:
             self.store.log_activity(
                 conn, self.exploration_id, "agent_budget_settlement", "Agent 预算结算",
+                node_id=intent_id,
                 metadata={"run_id": self.run_id, "role": role, "reason": reason,
-                          "usage": usage, "counts": counts})
+                          "usage": usage, "counts": counts, "intent_id": intent_id})
+
+    def latest_settlement(self, intent_id: int):
+        with self.database.connect() as conn:
+            row = conn.execute(
+                "SELECT metadata FROM activity WHERE exploration_id=%s AND kind='agent_budget_settlement' "
+                "AND metadata->>'intent_id' = %s ORDER BY id DESC LIMIT 1",
+                (self.exploration_id, str(intent_id))
+            ).fetchone()
+        return (row["metadata"] or {}) if row else {}
+
+    def _log_todos(self, conn, todos):
+        data = [{"id": t.id, "text": t.text, "done": t.done,
+                 "status": getattr(t, "status", "completed" if t.done else "pending")} for t in todos]
+        self.store.log_activity(
+            conn, self.exploration_id, "planner_todo", "Planner Todo 更新",
+            metadata={"run_id": self.run_id, "todos": data})
+        return data
 
     def set_todos(self, todos):
-        data = [{"id": t.id, "text": t.text, "done": t.done} for t in todos]
         with self.database.connect() as conn:
-            self.store.log_activity(
-                conn, self.exploration_id, "planner_todo", "Planner Todo 更新",
-                metadata={"run_id": self.run_id, "todos": data})
-        return data
+            return self._log_todos(conn, todos)
 
     def get_todos(self):
         with self.database.connect() as conn:
@@ -439,9 +572,40 @@ class ArtexRepository:
         with self.database.connect() as conn:
             rows = conn.execute(
                 "SELECT src_id,rel,dst_id FROM exploration_edges WHERE exploration_id=%s "
-                "ORDER BY created_at, src_id, dst_id LIMIT 200", (self.exploration_id,)
+                "ORDER BY created_at DESC, src_id DESC, dst_id DESC LIMIT 500", (self.exploration_id,)
             ).fetchall()
         return [{"src_id": r["src_id"], "rel": r["rel"], "dst_id": r["dst_id"]} for r in rows]
+
+    def next_work_delay(self):
+        """返回下一个未来定时 Intent 的等待秒数；无明确未来时间返回 None。"""
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        with self.database.connect() as conn:
+            rows = conn.execute(
+                "SELECT payload FROM exploration_nodes WHERE exploration_id=%s AND kind='intent' "
+                "AND state='open'", (self.exploration_id,)
+            ).fetchall()
+        delays = []
+        for row in rows:
+            raw = (row["payload"] or {}).get("not_before")
+            value = (row["payload"] or {}).get("not_before_unix")
+            if not raw or isinstance(value, bool) or not isinstance(value, int):
+                continue
+            try:
+                raw_due = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if raw_due.tzinfo is None or raw_due.utcoffset() is None:
+                continue
+            expected = int(raw_due.timestamp()) + (1 if raw_due.microsecond else 0)
+            if value != expected:
+                continue
+            try:
+                due = datetime.fromtimestamp(value, timezone.utc)
+            except (ValueError, OSError):
+                continue
+            delays.append(max(0.0, (due - now).total_seconds()))
+        return min(delays) if delays else None
 
     def has_work(self) -> bool:
         with self.database.connect() as conn:
@@ -473,16 +637,22 @@ class ArtexRepository:
             )
             rows = conn.execute(
                 "SELECT id,payload,priority FROM exploration_nodes WHERE exploration_id=%s "
-                "AND kind='intent' AND state='open' ORDER BY priority DESC,id LIMIT 20",
+                "AND kind='intent' AND state='open' AND ("
+                " NOT (payload ? 'not_before')"
+                " OR (jsonb_typeof(payload->'not_before_unix') = 'number'"
+                "     AND (payload->>'not_before_unix') ~ '^-?[0-9]+$'"
+                "     AND (payload->>'not_before') ~ '(Z|[+-][0-9]{2}:[0-9]{2})$'"
+                "     AND (payload->>'not_before_unix')::numeric <= extract(epoch FROM now()))"
+                ") ORDER BY priority DESC,id LIMIT 20",
                 (self.exploration_id,),
             ).fetchall()
             for row in rows:
-                not_before = row["payload"].get("not_before")
-                if not_before:
-                    try:
-                        if datetime.fromisoformat(str(not_before).replace("Z", "+00:00")) > datetime.now(timezone.utc):
-                            continue
-                    except ValueError:
+                payload = row["payload"] or {}
+                if "not_before" in payload:
+                    value = payload.get("not_before_unix")
+                    if isinstance(value, bool) or not isinstance(value, int):
+                        continue
+                    if value > int(__import__("time").time()):
                         continue
                 token = secrets.token_hex(16)
                 updated = conn.execute(
