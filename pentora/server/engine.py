@@ -33,6 +33,9 @@ class EngineControl:
     def notify(self, kind="recheck", detail=""):
         return self._invoke(self.engine.notify_agent, kind, detail)
 
+    def cancel_work(self, intent_id, reason="worker_killed"):
+        return self._invoke(self.engine.cancel_work, intent_id, reason)
+
     def freeze(self):
         self.stop_pending = self._invoke(self.engine.freeze)
 
@@ -121,8 +124,12 @@ def assemble_engine(database, exploration, repository, config=None, agent_factor
 
     return engine, TaskManager(runtime_factory)
 
-def artex_workflow_factory(*, provider_factory, include_goals=True):
-    """构建 ARTEX 风格组件；provider 配置仍由调用方显式提供。"""
+def artex_workflow_factory(*, provider_factory, include_goals=True, observation_tool=None,
+                           evidence_verifier=None, transcript_store=None, tool_registry=None):
+    """构建 ARTEX 风格组件；provider 配置显式提供，Worker 默认具备本地只读工具与验证器。"""
+    from pentora.agent.artex.defaults import (
+        default_transcript_store, local_evidence_verifier, local_observation_tool)
+
     def build(**runtime):
         from pentora.agent.artex import ArtexRepository, GoalsAgent, PlannerAgent, WorkerAgent
         from pentora.engine import Components
@@ -130,8 +137,17 @@ def artex_workflow_factory(*, provider_factory, include_goals=True):
         repo = ArtexRepository(database, runtime["graph"].store, runtime["task_id"],
                                runtime["exploration_id"], runtime["run_id"])
         goals = GoalsAgent(repo, provider_factory=provider_factory) if include_goals else None
-        return Components(goals=goals, planner=PlannerAgent(repo, provider_factory=provider_factory),
-                          worker=WorkerAgent(repo, provider_factory=provider_factory), artex=True)
+        return Components(
+            goals=goals,
+            planner=PlannerAgent(repo, provider_factory=provider_factory),
+            worker=WorkerAgent(
+                repo, provider_factory=provider_factory,
+                evidence_verifier=evidence_verifier or local_evidence_verifier,
+                observation_tool=observation_tool or local_observation_tool,
+                transcript_store=(transcript_store if transcript_store is not None
+                                  else default_transcript_store()),
+                tool_registry=tool_registry),
+            artex=True)
     return build
 
 def default_artex_factory():
@@ -152,11 +168,17 @@ def default_artex_factory():
                 raise ValueError("ARTEX 当前仅支持 openai LLM profile")
             return OpenAIProvider(ProviderConfig(row["model"], profile_id=row["id"]),
                                   api_key=row["api_key"] or "", base_url=row["base_url"] or "")
+        from pentora.agent.artex.defaults import (
+            default_transcript_store, local_evidence_verifier, local_observation_tool)
         repo = ArtexRepository(database, runtime["graph"].store, runtime["task_id"],
                                runtime["exploration_id"], runtime["run_id"])
         return Components(
             goals=GoalsAgent(repo, provider_factory=provider_factory),
             planner=PlannerAgent(repo, provider_factory=provider_factory),
-            worker=WorkerAgent(repo, provider_factory=provider_factory),
+            worker=WorkerAgent(
+                repo, provider_factory=provider_factory,
+                evidence_verifier=local_evidence_verifier,
+                observation_tool=local_observation_tool,
+                transcript_store=default_transcript_store()),
             artex=True)
     return build

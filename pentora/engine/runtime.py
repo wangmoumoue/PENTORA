@@ -102,6 +102,7 @@ class EngineRuntime:
                 self._spawn(self._artex_planner, "artex-planner")
                 for index in range(self.config.workers):
                     self._spawn(lambda index=index: self._artex_worker(index), f"artex-worker-{index}")
+                self._spawn(self._artex_sweeper, "artex-claim-sweeper")
             else:
                 self._spawn(self._planner, "planner")
                 for index in range(self.config.workers):
@@ -203,6 +204,18 @@ class EngineRuntime:
             self.pause_requested.clear()
             self.paused.clear()
             self.state = "running"
+
+    def cancel_work(self, intent_id: int, reason: str = "worker_killed"):
+        """取消单个运行中的 Worker；返回是否找到活动工作。"""
+        work = self.active_work.get(intent_id)
+        if work is None or work.ended:
+            return False
+        work.cancel_reason = "worker_killed"
+        work.kill_reason = reason
+        if self.loop and not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(work.handle.cancel)
+            return True
+        return False
 
     def external_event(self, kind: str = "recheck", detail: str = ""):
         """线程安全地向当前运行投递外部事件（MainAgent/人工操作使用）。"""
@@ -393,7 +406,8 @@ class EngineRuntime:
                 no_progress = 0
                 if result.kind == "review":
                     self.error = result.reason_code or "planning_review"
-                    self.finish("failed")
+                    # 人工复核不是任务失败：映射为 interrupted（任务状态 paused），允许人工 resume。
+                    self.finish("interrupted")
                     return
                 if result.kind == "wait":
                     self.artex_wake.set()
@@ -434,6 +448,22 @@ class EngineRuntime:
             self.error = "authorization_revoked"
             self.finish("stopped")
             return
+
+    async def _artex_sweeper(self):
+        """独立周期回收过期 claim，不依赖下一次 claim 才清理。"""
+        repo = self.agents.planner.repository
+        while not self.ending.is_set():
+            try:
+                count = await asyncio.to_thread(repo.sweep_expired_claims)
+                if count:
+                    self.artex_wake.set()
+                    self.event_queue.put_nowait(EngineEvent(self.run_id, "recheck"))
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(self.ending.wait(), timeout=2.0)
+            except TimeoutError:
+                pass
 
     async def _artex_worker(self, index):
         if self.agents is None:
@@ -525,9 +555,13 @@ class EngineRuntime:
                         settled = False
                     if not settled:
                         self.error = "worker_settle_failed"
+                        if work.cancel_reason == "worker_killed":
+                            self.finish("failed")
+                            return
                     interrupted = await asyncio.to_thread(repo.latest_settlement, item.intent_id)
-                    # 运行结束的取消必须继续向上传播。
-                    raise
+                    # 单个 Worker 被人工 kill 只结束该工作，Task 继续运行；整体停止仍向上传播。
+                    if work.cancel_reason != "worker_killed":
+                        raise
             except Exception as exc:  # worker 失败不能悄悄变成完成
                 try:
                     settled = await asyncio.to_thread(

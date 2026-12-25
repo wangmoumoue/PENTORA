@@ -51,12 +51,12 @@ def _provider_factory():
                         decision="progress", done=True, intents=[], proofs=[
                             GoalProofDraft(goal_id=open_goals[0]["goal_id"],
                                            evidence_id=facts[0]["fact_id"], reason="fact 已核验")
-                        ], wait=WaitDraft(prerequisite_ids=[], reason=""), reason="prove", todos=[])
+                        ], wait=WaitDraft(prerequisite_ids=[], reason=""), reason="prove", todos=[], history_query="", history_offset=0)
                 else:
                     draft = PlannerDraft(
                         decision="progress", done=True, intents=[
                             IntentDraft(summary="核对合成材料", priority=5, parent_ids=[], asset_ids=[])
-                        ], proofs=[], wait=WaitDraft(prerequisite_ids=[], reason=""), reason="dispatch", todos=[])
+                        ], proofs=[], wait=WaitDraft(prerequisite_ids=[], reason=""), reason="dispatch", todos=[], history_query="", history_offset=0)
                 text = json.dumps(draft.model_dump(mode="json"), ensure_ascii=False)
             else:
                 user = json.loads(request.messages[-1].content)
@@ -64,7 +64,7 @@ def _provider_factory():
                     draft = WorkerAnswerDraft(action="observe", summary="", payload_json="",
                                               observation_request="读取本地材料", reason="")
                 else:
-                    draft = WorkerAnswerDraft(action="answer", summary="材料核对完成",
+                    draft = WorkerAnswerDraft(action="answer", summary="核对合成材料",
                                               payload_json='{"ok": true}', observation_request="",
                                               reason="")
                 text = json.dumps(draft.model_dump(mode="json"), ensure_ascii=False)
@@ -79,7 +79,7 @@ def _terminal(svc, tid):
     deadline = monotonic() + 20
     while monotonic() < deadline:
         task = svc.detail(tid)
-        if task["status"] in ("completed", "failed", "stopped", "timeout", "interrupted"):
+        if task["status"] in ("completed", "failed", "stopped", "timeout", "interrupted", "paused"):
             return task
         sleep(0.05)
     raise AssertionError("task did not settle")
@@ -289,11 +289,16 @@ def test_goal_completion_requires_valid_proof(database_dsn):
         tid = created.json()["id"]
         goal = app.state.exploration.create_node(
             tid, NodeWrite(kind="goal", state="open", payload={"text": "需要证据"}, origin="human"))
+        task = app.state.tasks.detail(tid)
+        with app.state.database.connect() as conn:
+            activity = app.state.exploration.store.log_activity(
+                conn, task["exploration_id"], "worker_observation", "观察记录",
+                metadata={"request": "查看", "observation": {"value": "observed"}})
         fact = app.state.exploration.create_node(
             tid, NodeWrite(kind="fact", state="confirmed",
                            payload={"summary": "观察证据", "provenance": "observed",
-                                    "confidence": "observed"}, origin="worker"))
-        task = app.state.tasks.detail(tid)
+                                    "confidence": "observed", "source": "mock",
+                                    "provenance_activity_id": activity["id"]}, origin="worker"))
         repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], task["run_id"])
         assert repo.goals_met() is False
         assert repo.prove_goal(goal["id"], fact["id"], "观察到") is True
@@ -328,10 +333,16 @@ def test_partial_proof_does_not_wait_forever_with_no_work(database_dsn):
             tid, NodeWrite(kind="goal", state="open", payload={"text": "目标一"}, origin="human"))
         app.state.exploration.create_node(
             tid, NodeWrite(kind="goal", state="open", payload={"text": "目标二"}, origin="human"))
+        task0 = app.state.tasks.detail(tid)
+        with app.state.database.connect() as conn:
+            activity = app.state.exploration.store.log_activity(
+                conn, task0["exploration_id"], "worker_observation", "已观察",
+                metadata={"request": "查看", "observation": {"value": "observed"}})
         app.state.exploration.create_node(
             tid, NodeWrite(kind="fact", state="confirmed",
                            payload={"summary": "已观察证据", "provenance": "observed",
-                                    "confidence": "observed"}, origin="worker"))
+                                    "confidence": "observed", "source": "mock",
+                                    "provenance_activity_id": activity["id"]}, origin="worker"))
         app.state.tasks.control(tid, "start")
         task = _terminal(app.state.tasks, tid)
         assert task["status"] == "completed", task
@@ -597,6 +608,10 @@ def test_worker_finding_and_asset_callbacks_write_local_services(database_dsn):
                         payload_json=json.dumps({"vulnclass": "synthetic", "name": "本地发现",
                                                  "summary": "Worker 回调测试", "confidence": 50,
                                                  "asset_ids": asset_ids}), observation_request="", reason="")
+                elif len(calls) == 3:
+                    draft = WorkerAnswerDraft(action="observe", summary="",
+                                              payload_json="", observation_request="查看本地上下文",
+                                              reason="")
                 else:
                     draft = WorkerAnswerDraft(action="answer", summary="本地结论",
                                               payload_json='{"ok": true}', observation_request="", reason="")
@@ -606,9 +621,10 @@ def test_worker_finding_and_asset_callbacks_write_local_services(database_dsn):
             return p
         worker = WorkerAgent(
             repo, provider_factory=factory,
+            observation_tool=lambda request, item: {"value": "ok"},
             evidence_verifier=lambda item, summary, payload, observations: {
-                "accepted": payload == {"ok": True}, "provenance": "observed",
-                "confidence": "observed"},
+                "accepted": payload == {"ok": True} and bool(observations),
+                "provenance": "observed", "confidence": "observed"},
             finding_writer=finding_writer, asset_writer=asset_writer)
         result = asyncio.run(worker.execute(item))
         assert result.state == "done"
@@ -639,10 +655,13 @@ def test_worker_budget_counters_are_per_execution(database_dsn):
         repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"],
                                task["run_id"] or 1)
 
+        prompts = []
+
         def factory(profile, request_id):
             p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
             calls = []
             async def send(key, request, schema):
+                prompts.append(json.loads(request.messages[-1].content))
                 calls.append(1)
                 if len(calls) % 2 == 1:
                     draft = WorkerAnswerDraft(action="observe", summary="观察",
@@ -663,6 +682,7 @@ def test_worker_budget_counters_are_per_execution(database_dsn):
                 "provenance": "observed", "confidence": "observed"})
         first = repo.claim_next("owner-test")
         assert first is not None
+        assert repo.steer_intent(first.intent_id, "只做本地核对")
         r1 = asyncio.run(worker.execute(first))
         second = repo.claim_next("owner-test")
         assert second is not None
@@ -671,6 +691,13 @@ def test_worker_budget_counters_are_per_execution(database_dsn):
         assert r1.observed == 1 and r1.write_counts["observed"] == 1
         assert r2.state == "done" and r2.write_counts["tool_calls"] == 1
         assert r2.observed == 1 and r2.write_counts["observed"] == 1
+        # 工具预算耗尽后，下一次模型请求前就应收到 wrap-up 指令，而不是再等一轮。
+        assert prompts[0]["wrapup"] is False
+        assert prompts[1]["wrapup"] is True
+        assert prompts[3]["wrapup"] is True
+        assert prompts[0]["guidance"] == ["只做本地核对"]
+        assert prompts[1]["guidance"] == []
+        assert prompts[2]["guidance"] == []
 
 
 def test_worker_turn_limit_returns_intermediate_write_counts(database_dsn):
@@ -744,11 +771,10 @@ def test_wait_prerequisite_semantics(database_dsn):
         repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
         future_dt = datetime.now(timezone.utc) + timedelta(minutes=5)
         future = future_dt.isoformat()
-        future_unix = int(future_dt.timestamp()) + (1 if future_dt.microsecond else 0)
         n_future = app.state.exploration.create_node(
             tid, NodeWrite(kind="intent", state="open",
-                           payload={"summary": "future", "not_before": future,
-                                    "not_before_unix": future_unix}, origin="planner"))["id"]
+                           payload={"summary": "future", "not_before": future},
+                           origin="planner"))["id"]
         n_paused = app.state.exploration.create_node(
             tid, NodeWrite(kind="intent", state="paused", payload={"summary": "paused"}, origin="planner"))["id"]
         n_exhausted = app.state.exploration.create_node(
@@ -763,7 +789,7 @@ def test_wait_prerequisite_semantics(database_dsn):
         def wait(ids):
             return PlannerDraft(decision="wait", done=True, intents=[], proofs=[],
                                 wait=WaitDraft(prerequisite_ids=ids, reason="等待前置"),
-                                reason="", todos=[])
+                                reason="", todos=[], history_query="", history_offset=0)
         repo.apply_plan(wait([n_future]))
         repo.apply_plan(wait([n_paused]))
         repo.apply_plan(wait([n_fact]))
@@ -801,17 +827,15 @@ def test_scheduled_intent_is_not_claimable_until_due(database_dsn):
         task = app.state.tasks.detail(tid)
         repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
         due = datetime.now(timezone.utc) + timedelta(seconds=0.6)
-        due_unix = int(due.timestamp()) + (1 if due.microsecond else 0)
         app.state.exploration.create_node(
             tid, NodeWrite(kind="intent", state="open",
-                           payload={"summary": "未来工作", "not_before": due.isoformat(),
-                                    "not_before_unix": due_unix},
+                           payload={"summary": "未来工作", "not_before": due.isoformat()},
                            origin="planner"))
         assert repo.has_work() is True
         assert repo.claim_next("owner-test") is None
         delay = repo.next_work_delay()
         assert delay is not None and 0 < delay <= 2.0
-        sleep(1.6)
+        sleep(2.2)
         item = repo.claim_next("owner-test")
         assert item is not None and item.summary == "未来工作"
 
@@ -828,7 +852,7 @@ def test_engine_wakes_scheduled_intent_when_due(database_dsn):
             if request.output is PlannerDraft:
                 draft = PlannerDraft(decision="progress", done=True, intents=[], proofs=[],
                                      wait=WaitDraft(prerequisite_ids=[], reason=""),
-                                     reason="等待定时工作", todos=[])
+                                     reason="等待定时工作", todos=[], history_query="", history_offset=0)
                 return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
                               "stop", TokenUsage(1, 1), p.config.model)
             return await original(key, request, schema)
@@ -860,11 +884,9 @@ def test_engine_wakes_scheduled_intent_when_due(database_dsn):
         app.state.exploration.create_node(
             tid, NodeWrite(kind="goal", state="open", payload={"text": "定时目标"}, origin="goals"))
         due = datetime.now(timezone.utc) + timedelta(seconds=0.6)
-        due_unix = int(due.timestamp()) + (1 if due.microsecond else 0)
         app.state.exploration.create_node(
             tid, NodeWrite(kind="intent", state="open",
-                           payload={"summary": "到期自动执行", "not_before": due.isoformat(),
-                                    "not_before_unix": due_unix},
+                           payload={"summary": "到期自动执行", "not_before": due.isoformat()},
                            origin="planner"))
         app.state.tasks.control(tid, "start")
         deadline = monotonic() + 8
@@ -953,12 +975,10 @@ def test_claim_next_filters_schedule_before_limit(database_dsn):
         repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
         future_dt = datetime.now(timezone.utc) + timedelta(hours=1)
         future = future_dt.isoformat()
-        future_unix = int(future_dt.timestamp()) + (1 if future_dt.microsecond else 0)
         for i in range(25):
             app.state.exploration.create_node(
                 tid, NodeWrite(kind="intent", state="open",
-                               payload={"summary": f"future-{i}", "not_before": future,
-                                        "not_before_unix": future_unix},
+                               payload={"summary": f"future-{i}", "not_before": future},
                                priority=10, origin="planner"))
         app.state.exploration.create_node(
             tid, NodeWrite(kind="intent", state="open", payload={"summary": "ready-low"},
@@ -969,6 +989,7 @@ def test_claim_next_filters_schedule_before_limit(database_dsn):
 
 def test_malformed_schedule_rejected_without_crash(database_dsn):
     from datetime import datetime, timedelta, timezone
+    from pentora.tasks.lifecycle import InvalidConfiguration
     db = Database(database_dsn)
     app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
     with TestClient(app, base_url="http://localhost") as client:
@@ -984,36 +1005,396 @@ def test_malformed_schedule_rejected_without_crash(database_dsn):
         future = now + timedelta(minutes=5)
         unix = int(future.timestamp()) + (1 if future.microsecond else 0)
         naive = future.replace(tzinfo=None).isoformat()
-        n_naive = app.state.exploration.create_node(
-            tid, NodeWrite(kind="intent", state="open",
-                           payload={"summary": "naive", "not_before": naive,
-                                    "not_before_unix": unix}, origin="planner"))["id"]
-        n_missing = app.state.exploration.create_node(
-            tid, NodeWrite(kind="intent", state="open",
-                           payload={"summary": "missing-unix", "not_before": future.isoformat()},
-                           origin="planner"))["id"]
-        n_float = app.state.exploration.create_node(
-            tid, NodeWrite(kind="intent", state="open",
-                           payload={"summary": "float-unix", "not_before": future.isoformat(),
-                                    "not_before_unix": float(unix)}, origin="planner"))["id"]
-        n_string = app.state.exploration.create_node(
-            tid, NodeWrite(kind="intent", state="open",
-                           payload={"summary": "string-unix", "not_before": future.isoformat(),
-                                    "not_before_unix": str(unix)}, origin="planner"))["id"]
 
-        def wait(ids):
-            return PlannerDraft(decision="wait", done=True, intents=[], proofs=[],
-                                wait=WaitDraft(prerequisite_ids=ids, reason="异常时间"),
-                                reason="", todos=[])
-        for node_id in (n_naive, n_missing, n_float, n_string):
-            with pytest.raises(ArtexError):
-                repo.apply_plan(wait([node_id]))
-        # 不带时区的过期任务不得触发 naive/aware 比较异常，也不得被领取。
-        stale_naive = (now - timedelta(minutes=1)).replace(tzinfo=None).isoformat()
-        app.state.exploration.create_node(
+        # 写入层规范化：缺 unix / float / string 都由服务派生整数 unix。
+        for label, extra in (("missing", {}), ("float", {"not_before_unix": float(unix)}),
+                             ("string", {"not_before_unix": str(unix)})):
+            payload = {"summary": label, "not_before": future.isoformat(), **extra}
+            node = app.state.exploration.create_node(
+                tid, NodeWrite(kind="intent", state="open", payload=payload, origin="planner"))
+            stored = node["payload"]
+            expected = int(datetime.fromisoformat(stored["not_before"].replace("Z", "+00:00")).timestamp())
+            expected += 1 if datetime.fromisoformat(stored["not_before"].replace("Z", "+00:00")).microsecond else 0
+            assert isinstance(stored["not_before_unix"], int)
+            assert stored["not_before_unix"] == expected
+            repo.apply_plan(PlannerDraft(
+                decision="wait", done=True, intents=[], proofs=[],
+                wait=WaitDraft(prerequisite_ids=[node["id"]], reason="规范化后合法"),
+                reason="", todos=[], history_query="", history_offset=0))
+        # 写入层拒绝无时区时间。
+        with pytest.raises(InvalidConfiguration):
+            app.state.exploration.create_node(
+                tid, NodeWrite(kind="intent", state="open",
+                               payload={"summary": "naive", "not_before": naive},
+                               origin="planner"))
+        # 绕过写入层的存量异常数据：等待校验拒绝，Worker 领取不抛 naive/aware 异常。
+        legacy = app.state.exploration.create_node(
             tid, NodeWrite(kind="intent", state="open",
-                           payload={"summary": "stale-naive", "not_before": stale_naive,
-                                    "not_before_unix": int((now - timedelta(minutes=1)).timestamp())},
-                           priority=100, origin="planner"))
+                           payload={"summary": "legacy", "not_before": future.isoformat()},
+                           origin="planner"))["id"]
+        stale = app.state.exploration.create_node(
+            tid, NodeWrite(kind="intent", state="open",
+                           payload={"summary": "stale-naive", "not_before": future.isoformat()},
+                           priority=100, origin="planner"))["id"]
+        stale_naive = (now - timedelta(minutes=1)).replace(tzinfo=None).isoformat()
+        with app.state.database.connect() as conn:
+            conn.execute("UPDATE exploration_nodes SET payload = payload || %s::jsonb WHERE id=%s",
+                         (json.dumps({"not_before": naive}), legacy))
+            conn.execute("UPDATE exploration_nodes SET payload = payload || %s::jsonb WHERE id=%s",
+                         (json.dumps({"not_before": stale_naive,
+                                      "not_before_unix": int((now - timedelta(minutes=1)).timestamp())}), stale))
+        with pytest.raises(ArtexError):
+            repo.apply_plan(PlannerDraft(
+                decision="wait", done=True, intents=[], proofs=[],
+                wait=WaitDraft(prerequisite_ids=[legacy], reason="异常存量"), reason="", todos=[], history_query="", history_offset=0))
         item = repo.claim_next("owner-test")
         assert item is None
+
+
+def test_artex_workflow_factory_provides_default_worker_dependencies(database_dsn):
+    from pentora.server.engine import artex_workflow_factory
+    factory = artex_workflow_factory(provider_factory=_provider_factory())
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1),
+                     goals_factory=factory)
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "默认装配端到端", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        app.state.tasks.control(tid, "start")
+        task = _terminal(app.state.tasks, tid)
+        assert task["status"] == "completed", task
+
+
+def test_expired_claim_is_reclaimed_as_open(database_dsn):
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "过期回收", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        app.state.exploration.create_node(
+            tid, NodeWrite(kind="intent", state="open", payload={"summary": "重领"}, origin="planner"))
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+        first = repo.claim_next("owner-a")
+        assert first is not None
+        with app.state.database.connect() as conn:
+            conn.execute(
+                "UPDATE exploration_nodes SET last_heartbeat_at = now() - interval '1 hour' WHERE id=%s",
+                (first.intent_id,))
+        second = repo.claim_next("owner-b")
+        assert second is not None and second.intent_id == first.intent_id
+        assert second.owner == "owner-b" and second.token != first.token
+
+
+def test_planning_history_reaches_beyond_recent_fact_window(database_dsn):
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "历史检索", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+        ids = []
+        for i in range(101):
+            node = app.state.exploration.create_node(
+                tid, NodeWrite(kind="fact", state="confirmed",
+                               payload={"summary": f"f{i}", "provenance": "observed",
+                                        "confidence": "observed", "source": "mock"},
+                               origin="worker"))
+            ids.append(node["id"])
+        _, _, recent = repo.snapshot()
+        assert len(recent) == 50 and ids[0] not in {f.node_id for f in recent}
+        history = repo.planning_history()
+        assert history["fact_total"] == 101
+        assert len(history["oldest_facts"]) == 5
+        assert history["oldest_facts"][0]["fact_id"] == ids[0]
+        # 中间窗口 id 50 不在预加载指针中，但可通过分页/关键词检索。
+        assert ids[50] not in {f["fact_id"] for f in history["oldest_facts"]}
+        page = repo.planning_history_page(offset=50, limit=10, query="")
+        assert ids[50] in {f["fact_id"] for f in page["facts"]}
+        searched = repo.planning_history_page(offset=0, limit=10, query="f100")
+        assert ids[100] in {f["fact_id"] for f in searched["facts"]}
+
+
+def test_planner_model_timeout_persists_retrying_progress(database_dsn):
+    from pentora.agent.artex.models import TriggerEvent
+    from pentora.llm.models import LLMError
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "规划异常恢复", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        app.state.exploration.create_node(
+            tid, NodeWrite(kind="goal", state="open", payload={"text": "恢复目标"}, origin="goals"))
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+
+        def factory(profile, request_id):
+            p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+            async def send(key, request, schema):
+                raise LLMError("timeout", "transport")
+            p._send = send
+            return p
+        planner = PlannerAgent(repo, provider_factory=factory)
+        result = asyncio.run(planner.plan_round((TriggerEvent("start"),)))
+        assert result.kind == "wait" and result.reason_code == "planning_retrying"
+        assert result.delay_seconds == 30
+        progress = repo.get_planner_progress()
+        assert progress["state"] == "retrying"
+        assert progress["failures"] == 1
+        assert progress["next_check_at"] is not None
+
+
+def test_planning_review_pauses_instead_of_failing(database_dsn):
+    db = Database(database_dsn)
+    def factory(profile, request_id):
+        p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+        async def send(key, request, schema):
+            draft = PlannerDraft(decision="review", done=True, intents=[], proofs=[],
+                                 wait=WaitDraft(prerequisite_ids=[], reason=""),
+                                 reason="需要人工确认范围", todos=[], history_query="", history_offset=0)
+            return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                          "stop", TokenUsage(1, 1), p.config.model)
+        p._send = send
+        return p
+    def components(**runtime):
+        repo = ArtexRepository(db, runtime["graph"].store, runtime["task_id"],
+                               runtime["exploration_id"], runtime["run_id"])
+        return __import__("pentora.engine", fromlist=["Components"]).Components(
+            goals=None, planner=PlannerAgent(repo, provider_factory=factory),
+            worker=WorkerAgent(repo, provider_factory=factory), artex=True)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1),
+                     goals_factory=components)
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "人工复核", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        app.state.exploration.create_node(
+            tid, NodeWrite(kind="goal", state="open", payload={"text": "人工确认"}, origin="goals"))
+        app.state.tasks.control(tid, "start")
+        task = _terminal(app.state.tasks, tid)
+        assert task["status"] == "paused", task
+        assert task["end_reason"] == "planning_review", task
+
+
+def test_default_verifier_rejects_ungrounded_numeric_claim():
+    from types import SimpleNamespace
+    from pentora.agent.artex.defaults import local_evidence_verifier, local_observation_tool
+    item = SimpleNamespace(intent_id=1, summary="核对仓库图书数量", payload={})
+    observation = local_observation_tool("查看上下文", item)
+    observations = [{"request": "查看上下文", "observation": observation}]
+    bad = local_evidence_verifier(item, "仓库中恰有987654册图书", {"ok": True}, observations)
+    assert bad["accepted"] is False
+    bad_text = local_evidence_verifier(item, "仓库中恰有红色绘本", {"ok": True}, observations)
+    assert bad_text["accepted"] is False
+    bad_payload = local_evidence_verifier(item, "核对仓库图书数量", {"ok": True, "count": 987654}, observations)
+    assert bad_payload["accepted"] is False
+    ok = local_evidence_verifier(item, "核对仓库图书数量", {"ok": True}, observations)
+    assert ok["accepted"] is True
+
+
+def test_worker_model_retry_uses_new_request_id(database_dsn):
+    from pentora.llm.models import LLMError
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "Worker 重试", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        app.state.exploration.create_node(
+            tid, NodeWrite(kind="intent", state="open", payload={"summary": "重试工作"}, origin="planner"))
+        task = app.state.tasks.detail(tid)
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+        item = repo.claim_next("owner-test")
+        assert item is not None
+        calls = []
+        prompts = []
+
+        def factory(profile, request_id):
+            p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+            async def send(key, request, schema):
+                calls.append(key)
+                prompts.append(json.loads(request.messages[-1].content))
+                if len(calls) == 1:
+                    raise LLMError("timeout", "transport")
+                if len(calls) == 2:
+                    draft = WorkerAnswerDraft(action="observe", summary="",
+                                              payload_json="", observation_request="读取",
+                                              reason="")
+                else:
+                    draft = WorkerAnswerDraft(action="answer", summary="重试完成",
+                                              payload_json='{"ok": true}', observation_request="", reason="")
+                return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                              "stop", TokenUsage(1, 1), p.config.model)
+            p._send = send
+            return p
+        worker = WorkerAgent(
+            repo, provider_factory=factory, max_model_retries=2, max_turns=1,
+            observation_tool=lambda request, item: {"value": "ok"},
+            evidence_verifier=lambda item, summary, payload, observations: {
+                "accepted": payload == {"ok": True} and bool(observations),
+                "provenance": "observed", "confidence": "observed"})
+        result = asyncio.run(worker.execute(item))
+        assert result.state == "done"
+        assert len(calls) == 3 and calls[0] != calls[1]
+        assert calls[2].endswith(".1")
+        assert prompts[2]["wrapup"] is True
+
+
+def test_kill_single_worker_does_not_fail_task(database_dsn):
+    db = Database(database_dsn)
+    planner_factory = _provider_factory()
+
+    def sleeping_factory(profile, request_id):
+        p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+        async def send(key, request, schema):
+            await asyncio.sleep(60)
+        p._send = send
+        return p
+
+    def components(**runtime):
+        repo = ArtexRepository(db, runtime["graph"].store, runtime["task_id"],
+                               runtime["exploration_id"], runtime["run_id"])
+        return __import__("pentora.engine", fromlist=["Components"]).Components(
+            goals=None, planner=PlannerAgent(repo, provider_factory=planner_factory),
+            worker=WorkerAgent(repo, provider_factory=sleeping_factory), artex=True)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1),
+                     goals_factory=components)
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "单 Worker 停止", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        app.state.exploration.create_node(
+            tid, NodeWrite(kind="goal", state="open", payload={"text": "继续运行目标"}, origin="goals"))
+        app.state.exploration.create_node(
+            tid, NodeWrite(kind="intent", state="open", payload={"summary": "保留的后续工作"}, origin="planner"))
+        app.state.tasks.control(tid, "start")
+        running = None
+        deadline = monotonic() + 8
+        while monotonic() < deadline:
+            with app.state.database.connect() as conn:
+                running = conn.execute(
+                    "SELECT id,state FROM exploration_nodes WHERE exploration_id=(SELECT exploration_id FROM tasks WHERE id=%s) "
+                    "AND kind='intent' AND state='running'", (tid,)).fetchone()
+            if running:
+                break
+            sleep(0.05)
+        assert running is not None
+        response = client.post(f"/api/tasks/{tid}/main/control",
+                               json={"action": "kill_work", "intent_id": running["id"],
+                                     "reason": "单工停止测试"})
+        response.raise_for_status()
+        assert response.json()["applied"] is True
+        deadline = monotonic() + 4
+        state = "running"
+        while monotonic() < deadline:
+            with app.state.database.connect() as conn:
+                row = conn.execute("SELECT state FROM exploration_nodes WHERE id=%s",
+                                   (running["id"],)).fetchone()
+                state = row["state"] if row else ""
+            if state == "stopped":
+                break
+            sleep(0.05)
+        assert state == "stopped"
+        after = app.state.tasks.detail(tid)
+        assert after["status"] == "running", after
+        app.state.tasks.control(tid, "stop", "cleanup")
+
+
+def test_long_task_history_stays_within_context_limit(database_dsn):
+    from pentora.agent.artex.models import TriggerEvent
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "长任务上下文", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        app.state.exploration.create_node(
+            tid, NodeWrite(kind="goal", state="open", payload={"text": "长任务"}, origin="goals"))
+        long_text = "这是一条用于验证长任务上下文压缩的历史事实摘要" * 20
+        for i in range(501):
+            app.state.exploration.create_node(
+                tid, NodeWrite(kind="fact", state="confirmed",
+                               payload={"summary": f"{long_text}-{i}", "provenance": "observed",
+                                        "confidence": "observed", "source": "mock"},
+                               origin="worker"))
+        for i in range(100):
+            app.state.exploration.create_node(
+                tid, NodeWrite(kind="intent", state="open",
+                               payload={"summary": f"{long_text}-intent-{i}"}, origin="planner"))
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+        calls = []
+
+        def factory(profile, request_id):
+            p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+            async def send(key, request, schema):
+                calls.append(key)
+                if len(calls) == 1:
+                    draft = PlannerDraft(decision="progress", done=False, intents=[], proofs=[],
+                                         wait=WaitDraft(prerequisite_ids=[], reason=""),
+                                         reason="继续规划", todos=[],
+                                         history_query="", history_offset=0)
+                else:
+                    draft = PlannerDraft(decision="review", done=True, intents=[], proofs=[],
+                                         wait=WaitDraft(prerequisite_ids=[], reason=""),
+                                         reason="上下文可读", todos=[],
+                                         history_query="", history_offset=0)
+                return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                              "stop", TokenUsage(1, 1), p.config.model)
+            p._send = send
+            return p
+        planner = PlannerAgent(repo, provider_factory=factory)
+        result = asyncio.run(planner.plan_round((TriggerEvent("start"),)))
+        assert result.kind == "review"
+        assert len(calls) == 2
+
+
+def test_prove_goal_rejects_fact_without_activity_provenance(database_dsn):
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "证据 fail-closed", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        goal = app.state.exploration.create_node(
+            tid, NodeWrite(kind="goal", state="open", payload={"text": "需要真实证据"}, origin="human"))
+        fact = app.state.exploration.create_node(
+            tid, NodeWrite(kind="fact", state="confirmed",
+                           payload={"summary": "模型自称观察", "provenance": "observed",
+                                    "confidence": "observed", "source": "mock"}, origin="worker"))
+        task = app.state.tasks.detail(tid)
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], task["run_id"])
+        with pytest.raises(ArtexError):
+            repo.prove_goal(goal["id"], fact["id"], "没有 activity 绑定")
+        assert repo.goals_met() is False

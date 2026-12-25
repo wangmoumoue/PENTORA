@@ -285,8 +285,11 @@ class TaskService:
             outcome = self.manager.stop(rt)
             if outcome == S.STOPPED and action == "interrupt":
                 outcome = S.INTERRUPTED
-            elif outcome not in FINAL:
+            elif outcome not in FINAL and outcome != S.INTERRUPTED:
                 outcome = S.FAILED
+            if (outcome == S.INTERRUPTED and not reason and rt.control.summary
+                    and rt.control.summary.get("error") in ("planning_review", "planning_needs_attention")):
+                reason = rt.control.summary["error"]
             if action == "delete":
                 self.manager.invoke(rt, "close")
             if not reason and rt.control.summary:
@@ -403,7 +406,14 @@ class TaskService:
         elif action == "steer_work" and intent_id:
             applied = repo.steer_intent(intent_id, message)
         elif action == "kill_work" and intent_id:
-            applied = repo.kill_intent(intent_id, reason)
+            rt = self.manager.get(task_id)
+            cancelled = False
+            if rt is not None:
+                try:
+                    cancelled = bool(self.manager.invoke(rt, "cancel_work", intent_id, reason))
+                except Exception:
+                    cancelled = False
+            applied = cancelled or repo.kill_intent(intent_id, reason)
         if applied and self.manager.get(task_id) is not None:
             try:
                 self.notify_agent(task_id, action)

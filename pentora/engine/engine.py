@@ -103,6 +103,10 @@ class Engine:
         rt = self._current(run_id)
         return rt.external_event(kind, detail)
 
+    def cancel_work(self, run_id, intent_id, reason="worker_killed"):
+        rt = self._current(run_id)
+        return rt.cancel_work(intent_id, reason)
+
     def pause(self, run_id):
         rt = self._current(run_id)
         self._call(rt, rt.pause)

@@ -49,6 +49,8 @@ class PlannerDraft(_Draft):
     wait: WaitDraft
     reason: Annotated[str, StringConstraints(max_length=500)]
     todos: Annotated[list[TodoDraft], Field(max_length=32)]
+    history_query: Annotated[str, StringConstraints(max_length=200)]
+    history_offset: Annotated[int, Field(ge=0, le=1000000)]
 
 
 class WorkerAnswerDraft(_Draft):

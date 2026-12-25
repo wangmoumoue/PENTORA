@@ -1,6 +1,6 @@
 """任务内的探索操作。带 _in 的方法沿用上层事务。"""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from contextlib import contextmanager, nullcontext
 from typing import Annotated, Literal
 
@@ -53,7 +53,29 @@ def goal_response(row):
     return result
 
 
+def _normalize_intent_schedule(payload):
+    out = dict(payload)
+    if "not_before" not in out:
+        out.pop("not_before_unix", None)
+        return out
+    raw = out.get("not_before")
+    if not isinstance(raw, str) or not raw.strip() or "T" not in raw:
+        raise InvalidConfiguration("not_before must be an RFC3339 timestamp with timezone")
+    try:
+        due = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        raise InvalidConfiguration("not_before must be an RFC3339 timestamp with timezone") from None
+    if due.tzinfo is None or due.utcoffset() is None:
+        raise InvalidConfiguration("not_before must include timezone")
+    sec = int(due.timestamp()) + (1 if due.microsecond else 0)
+    out["not_before"] = due.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    out["not_before_unix"] = sec
+    return out
+
+
 def normalized_content(kind, payload, state, reason):
+    if kind == "intent":
+        payload = _normalize_intent_schedule(payload)
     if kind == "goal":
         key = "text" if "text" in payload else "summary"
         goal = GoalWrite(text=payload.get(key), vulnclass=payload.get("vulnclass", ""))

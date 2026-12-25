@@ -315,8 +315,20 @@ class ArtexRepository:
         if evidence is None or evidence["kind"] not in ("fact", "finding") or evidence["state"] == "dismissed":
             raise ArtexError("invalid_evidence")
         evidence_payload = evidence["payload"] or {}
+        activity_id = evidence_payload.get("provenance_activity_id")
         if (evidence_payload.get("provenance") != "observed"
-                or evidence_payload.get("confidence") != "observed"):
+                or evidence_payload.get("confidence") != "observed"
+                or type(activity_id) is not int or activity_id <= 0
+                or evidence_payload.get("source") not in ("local", "mock", "tool_output")):
+            raise ArtexError("unverified_evidence")
+        activity = conn.execute(
+            "SELECT id,node_id,kind,is_error FROM activity WHERE exploration_id=%s AND id=%s",
+            (self.exploration_id, activity_id),
+        ).fetchone()
+        if (activity is None or activity["kind"] != "worker_observation" or activity["is_error"]):
+            raise ArtexError("unverified_evidence")
+        fact_intent = evidence_payload.get("intent_id")
+        if fact_intent is not None and activity["node_id"] != fact_intent:
             raise ArtexError("unverified_evidence")
         existing = conn.execute(
             "SELECT 1 FROM exploration_edges WHERE exploration_id=%s AND src_id=%s AND rel='proves' AND dst_id=%s",
@@ -351,9 +363,18 @@ class ArtexRepository:
                             JOIN exploration_nodes ev ON ev.id=e.src_id AND ev.exploration_id=e.exploration_id
                             WHERE e.exploration_id=%s AND e.rel='proves' AND e.dst_id=g.id
                               AND ev.state NOT IN ('dismissed','deleted')
-                              AND (ev.kind='finding'
-                                   OR (ev.payload->>'provenance'='observed'
-                                       AND ev.payload->>'confidence'='observed'))
+                              AND ev.payload->>'provenance'='observed'
+                              AND ev.payload->>'confidence'='observed'
+                              AND ev.payload->>'source' IN ('local','mock','tool_output')
+                              AND ev.payload->>'provenance_activity_id' ~ '^[0-9]+$'
+                              AND EXISTS (
+                                SELECT 1 FROM activity a
+                                WHERE a.exploration_id=e.exploration_id
+                                  AND a.id=(ev.payload->>'provenance_activity_id')::bigint
+                                  AND a.kind='worker_observation' AND NOT a.is_error
+                                  AND (ev.payload->>'intent_id' IS NULL
+                                       OR a.node_id=(ev.payload->>'intent_id')::bigint)
+                              )
                           ) AS proved
                    FROM exploration_nodes g
                    WHERE g.exploration_id=%s AND g.kind='goal' ORDER BY g.id""",
@@ -370,6 +391,24 @@ class ArtexRepository:
         )
 
     # ---- Worker claim/settle ----
+
+    def steer_updates(self, intent_id: int, after_id: int = 0):
+        with self.database.connect() as conn:
+            rows = conn.execute(
+                "SELECT id,metadata FROM activity WHERE exploration_id=%s AND kind='steer_work' "
+                "AND node_id=%s AND id>%s ORDER BY id", (self.exploration_id, intent_id, after_id)
+            ).fetchall()
+        return [{"id": r["id"], "message": str((r["metadata"] or {}).get("message", ""))}
+                for r in rows if (r["metadata"] or {}).get("message")]
+
+    def steer_messages(self, intent_id: int):
+        with self.database.connect() as conn:
+            rows = conn.execute(
+                "SELECT metadata FROM activity WHERE exploration_id=%s AND kind='steer_work' "
+                "AND node_id=%s ORDER BY id", (self.exploration_id, intent_id)
+            ).fetchall()
+        return [str((r["metadata"] or {}).get("message", "")) for r in rows
+                if (r["metadata"] or {}).get("message")]
 
     def record_tool_call(self, intent_id: int, result):
         import hashlib
@@ -396,21 +435,22 @@ class ArtexRepository:
                 ).fetchone()
                 if row is None:
                     raise ArtexError("claim_lost")
-            self.store.log_activity(
+            row = self.store.log_activity(
                 conn, self.exploration_id, "worker_observation", "Worker 观察记录",
                 node_id=intent_id,
                 metadata={"run_id": self.run_id, "intent_id": intent_id,
                           "request": request, "observation": observation},
             )
+            return row["id"]
 
     def observations(self, intent_id: int):
         with self.database.connect() as conn:
             rows = conn.execute(
-                "SELECT metadata FROM activity WHERE exploration_id=%s AND kind='worker_observation' "
+                "SELECT id,metadata FROM activity WHERE exploration_id=%s AND kind='worker_observation' "
                 "AND metadata->>'intent_id' = %s ORDER BY id",
                 (self.exploration_id, str(intent_id)),
             ).fetchall()
-        return [{"request": r["metadata"].get("request", ""),
+        return [{"activity_id": r["id"], "request": r["metadata"].get("request", ""),
                  "observation": r["metadata"].get("observation")} for r in rows]
 
     def context_for_intent(self, intent_id: int):
@@ -526,6 +566,81 @@ class ArtexRepository:
         return {"goal": task["goal"] if task else "", "description": task["description"] if task else "",
                 "constraints": [{"kind": r["kind"], "text": r["text"]} for r in rows]}
 
+    def planning_history_page(self, offset: int = 0, limit: int = 50, query: str = ""):
+        """Planner 历史分页/关键词检索入口；不受近期快照窗口限制。"""
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 200:
+            raise ArtexError("invalid_history_page")
+        query = (query or "").strip()
+        with self.database.connect() as conn:
+            fact_total = conn.execute(
+                "SELECT count(*) AS n FROM exploration_nodes WHERE exploration_id=%s "
+                "AND kind='fact' AND state='confirmed'", (self.exploration_id,)
+            ).fetchone()["n"]
+            facts = conn.execute(
+                "SELECT id,state,payload FROM exploration_nodes WHERE exploration_id=%s "
+                "AND kind='fact' AND state='confirmed' "
+                "AND (%s = '' OR coalesce(payload->>'summary','') ILIKE %s) "
+                "ORDER BY id ASC LIMIT %s OFFSET %s",
+                (self.exploration_id, query, f"%{query}%", limit, offset)
+            ).fetchall()
+            intents = conn.execute(
+                "SELECT id,state,payload,priority,blocked_reason FROM exploration_nodes "
+                "WHERE exploration_id=%s AND kind='intent' "
+                "AND state NOT IN ('done','exhausted','stopped','deleted') "
+                "AND (%s = '' OR coalesce(payload->>'summary','') ILIKE %s) "
+                "ORDER BY id ASC LIMIT %s OFFSET %s",
+                (self.exploration_id, query, f"%{query}%", limit, offset)
+            ).fetchall()
+        return {
+            "offset": offset, "limit": limit, "query": query, "fact_total": fact_total,
+            "facts": [{"fact_id": r["id"], "state": r["state"],
+                       "summary": str((r["payload"] or {}).get("summary", "")),
+                       "provenance": str((r["payload"] or {}).get("provenance", ""))}
+                      for r in facts],
+            "intents": [{"intent_id": r["id"], "state": r["state"],
+                         "summary": str((r["payload"] or {}).get("summary", "")),
+                         "priority": r["priority"],
+                         "blocked_reason": str(r.get("blocked_reason") or "")}
+                        for r in intents],
+        }
+
+    def planning_history(self):
+        """ Planner 可用的历史窗口外检索：总数、最早 Fact、最早未完成 Intent。 """
+        with self.database.connect() as conn:
+            total = conn.execute(
+                "SELECT count(*) AS n FROM exploration_nodes WHERE exploration_id=%s "
+                "AND kind='fact' AND state='confirmed'", (self.exploration_id,)
+            ).fetchone()["n"]
+            facts = conn.execute(
+                "SELECT id,state,payload FROM exploration_nodes WHERE exploration_id=%s "
+                "AND kind='fact' AND state='confirmed' ORDER BY id ASC LIMIT 5",
+                (self.exploration_id,)
+            ).fetchall()
+            intents = conn.execute(
+                "SELECT id,state,payload,priority,blocked_reason FROM exploration_nodes "
+                "WHERE exploration_id=%s AND kind='intent' "
+                "AND state NOT IN ('done','exhausted','stopped','deleted') ORDER BY id ASC LIMIT 5",
+                (self.exploration_id,)
+            ).fetchall()
+            intent_total = conn.execute(
+                "SELECT count(*) AS n FROM exploration_nodes WHERE exploration_id=%s AND kind='intent' "
+                "AND state NOT IN ('done','exhausted','stopped','deleted')", (self.exploration_id,)
+            ).fetchone()["n"]
+        return {
+            "fact_total": total,
+            "intent_total": intent_total,
+            "oldest_facts": [{"fact_id": r["id"], "state": r["state"],
+                              "summary": str((r["payload"] or {}).get("summary", "")),
+                              "provenance": str((r["payload"] or {}).get("provenance", "")),
+                              "confidence": str((r["payload"] or {}).get("confidence", ""))}
+                             for r in facts],
+            "oldest_intents": [{"intent_id": r["id"], "state": r["state"],
+                                 "summary": str((r["payload"] or {}).get("summary", "")),
+                                 "priority": r["priority"],
+                                 "blocked_reason": str(r.get("blocked_reason") or "")}
+                                for r in intents],
+        }
+
     def task_context(self):
         with self.database.connect() as conn:
             return self._task_context_conn(conn)
@@ -576,6 +691,21 @@ class ArtexRepository:
             ).fetchall()
         return [{"src_id": r["src_id"], "rel": r["rel"], "dst_id": r["dst_id"]} for r in rows]
 
+    def has_ready_work(self) -> bool:
+        """当前可立即领取的 open Intent 是否存在（不把未来定时任务算作 ready）。"""
+        with self.database.connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM exploration_nodes WHERE exploration_id=%s AND kind='intent' "
+                "AND state='open' AND ("
+                " NOT (payload ? 'not_before')"
+                " OR (jsonb_typeof(payload->'not_before_unix') = 'number'"
+                "     AND (payload->>'not_before_unix') ~ '^-?[0-9]+$'"
+                "     AND (payload->>'not_before') ~ '(Z|[+-][0-9]{2}:[0-9]{2})$'"
+                "     AND (payload->>'not_before_unix')::numeric <= extract(epoch FROM now()))) "
+                "LIMIT 1", (self.exploration_id,)
+            ).fetchone()
+        return row is not None
+
     def next_work_delay(self):
         """返回下一个未来定时 Intent 的等待秒数；无明确未来时间返回 None。"""
         from datetime import datetime, timezone
@@ -618,7 +748,7 @@ class ArtexRepository:
     def sweep_expired_claims(self, ttl_seconds: int = 30) -> int:
         with self.database.connect() as conn:
             cur = conn.execute(
-                "UPDATE exploration_nodes SET state='blocked', blocked_reason='claim_expired', "
+                "UPDATE exploration_nodes SET state='open', blocked_reason=NULL, "
                 "unclaim_token=NULL, owner=NULL, last_heartbeat_at=now(), content_version=content_version+1 "
                 "WHERE exploration_id=%s AND kind='intent' AND state='running' "
                 "AND (last_heartbeat_at IS NULL OR last_heartbeat_at < now() - make_interval(secs => %s))",
@@ -629,7 +759,7 @@ class ArtexRepository:
     def claim_next(self, owner: str):
         with self.database.connect() as conn:
             conn.execute(
-                "UPDATE exploration_nodes SET state='blocked', blocked_reason='claim_expired', "
+                "UPDATE exploration_nodes SET state='open', blocked_reason=NULL, "
                 "unclaim_token=NULL, owner=NULL, last_heartbeat_at=now(), content_version=content_version+1 "
                 "WHERE exploration_id=%s AND kind='intent' AND state='running' "
                 "AND (last_heartbeat_at IS NULL OR last_heartbeat_at < now() - interval '30 seconds')",
@@ -695,7 +825,8 @@ class ArtexRepository:
             return True
 
     def write_working_fact(self, intent_id: int, token: str, summary: str, payload: dict, source: str,
-                           provenance: str, confidence: str, observations=None):
+                           provenance: str, confidence: str, observations=None,
+                           provenance_activity_id: int | None = None):
         with self.database.connect() as conn:
             row = conn.execute(
                 "SELECT id FROM exploration_nodes WHERE exploration_id=%s AND id=%s "
@@ -704,10 +835,13 @@ class ArtexRepository:
             ).fetchone()
             if row is None:
                 raise ArtexError("claim_lost")
-            verified = provenance == "observed" and confidence == "observed"
+            verified = (provenance == "observed" and confidence == "observed"
+                        and type(provenance_activity_id) is int and provenance_activity_id > 0
+                        and source in ("local", "mock", "tool_output"))
             fact_payload = {"summary": summary, "intent_id": intent_id, "payload": payload,
                             "provenance": provenance, "confidence": confidence, "source": source,
-                            "observations": observations or [], "working": True}
+                            "observations": observations or [], "working": True,
+                            "provenance_activity_id": provenance_activity_id}
             fact = self.store.insert_node(
                 conn, self.exploration_id, "fact", "confirmed" if verified else "dismissed",
                 fact_payload, origin="worker", complete=verified,
@@ -722,7 +856,8 @@ class ArtexRepository:
 
     def write_fact(self, intent_id: int, token: str, summary: str, payload: dict, source: str = "mock",
                    provenance: str = "model", confidence: str = "unverified", observations=None,
-                   settle_state: str = "done", blocked_reason: str = ""):
+                   settle_state: str = "done", blocked_reason: str = "",
+                   provenance_activity_id: int | None = None):
         with self.database.connect() as conn:
             row = conn.execute(
                 "SELECT id FROM exploration_nodes WHERE exploration_id=%s AND id=%s "
@@ -739,8 +874,11 @@ class ArtexRepository:
                 "confidence": confidence,
                 "source": source,
                 "observations": observations or [],
+                "provenance_activity_id": provenance_activity_id,
             }
-            verified = provenance == "observed" and confidence == "observed"
+            verified = (provenance == "observed" and confidence == "observed"
+                        and type(provenance_activity_id) is int and provenance_activity_id > 0
+                        and source in ("local", "mock", "tool_output"))
             fact = self.store.insert_node(
                 conn, self.exploration_id, "fact", "confirmed" if verified else "dismissed",
                 fact_payload, origin="worker", complete=True,
