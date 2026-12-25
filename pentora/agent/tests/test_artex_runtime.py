@@ -737,10 +737,18 @@ def test_worker_turn_limit_returns_intermediate_write_counts(database_dsn):
                 "accepted": payload == {"ok": True}, "provenance": "observed",
                 "confidence": "observed"})
         result = asyncio.run(worker.execute(item))
-        assert result.state == "blocked"
+        assert result.state == "exhausted"
         assert result.reason_code == "worker_turn_limit"
         assert result.write_counts["facts"] == 1
         assert len(result.fact_ids) == 1
+        with app.state.database.connect() as conn:
+            row = conn.execute(
+                "SELECT state,blocked_reason,completed_at,unclaim_token FROM exploration_nodes WHERE id=%s",
+                (item.intent_id,)).fetchone()
+            assert row["state"] == "exhausted"
+            assert row["blocked_reason"] is None
+            assert row["completed_at"] is not None
+            assert row["unclaim_token"] is None
         assert len(prompts) == 2
         assert prompts[0].get("wrapup") is False
         assert prompts[1].get("wrapup") is True
@@ -1196,7 +1204,7 @@ def test_planning_review_pauses_instead_of_failing(database_dsn):
             tid, NodeWrite(kind="goal", state="open", payload={"text": "人工确认"}, origin="goals"))
         app.state.tasks.control(tid, "start")
         task = _terminal(app.state.tasks, tid)
-        assert task["status"] == "paused", task
+        assert task["status"] == "interrupted", task
         assert task["end_reason"] == "planning_review", task
 
 
@@ -1335,8 +1343,9 @@ def test_long_task_history_stays_within_context_limit(database_dsn):
     db = Database(database_dsn)
     app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
     with TestClient(app, base_url="http://localhost") as client:
+        long_description = "任务说明与操作约束必须完整传递" * 80
         created = client.post("/api/tasks", json={
-            "goal": "长任务上下文", "timeout_seconds": 30,
+            "goal": "长任务上下文", "description": long_description, "timeout_seconds": 30,
             "scope": [{"kind": "subdomain", "value": "library.example.org"}],
         })
         created.raise_for_status()
@@ -1345,12 +1354,14 @@ def test_long_task_history_stays_within_context_limit(database_dsn):
         app.state.exploration.create_node(
             tid, NodeWrite(kind="goal", state="open", payload={"text": "长任务"}, origin="goals"))
         long_text = "这是一条用于验证长任务上下文压缩的历史事实摘要" * 20
+        ids = []
         for i in range(501):
-            app.state.exploration.create_node(
+            node = app.state.exploration.create_node(
                 tid, NodeWrite(kind="fact", state="confirmed",
                                payload={"summary": f"{long_text}-{i}", "provenance": "observed",
                                         "confidence": "observed", "source": "mock"},
                                origin="worker"))
+            ids.append(node["id"])
         for i in range(100):
             app.state.exploration.create_node(
                 tid, NodeWrite(kind="intent", state="open",
@@ -1370,7 +1381,8 @@ def test_long_task_history_stays_within_context_limit(database_dsn):
                     draft = PlannerDraft(decision="progress", done=False, intents=[], proofs=[],
                                          wait=WaitDraft(prerequisite_ids=[], reason=""),
                                          reason="继续规划", todos=todos_payload,
-                                         history_query="", history_offset=0, detail_node_ids=[])
+                                         history_query="", history_offset=0,
+                                         detail_node_ids=[ids[50]])
                 else:
                     draft = PlannerDraft(decision="review", done=True, intents=[], proofs=[],
                                          wait=WaitDraft(prerequisite_ids=[], reason=""),
@@ -1383,13 +1395,18 @@ def test_long_task_history_stays_within_context_limit(database_dsn):
         planner = PlannerAgent(repo, provider_factory=factory)
         result = asyncio.run(planner.plan_round((TriggerEvent("start"),)))
         assert result.kind == "review"
-        assert len(calls) == 2
+        assert len(calls) == 2, (result, len(calls))
         assert all(p["_context"]["used_bytes"] <= p["_context"]["budget_bytes"] for p in prompts)
         # 上一轮返回的 Todo 已变成本地 dict；下一轮仍必须完整、无损地提供给模型。
         assert prompts[0]["todos"] == []
         assert len(prompts[1]["todos"]) == 32
         assert [t["id"] for t in prompts[1]["todos"]] == [f"t{i}" for i in range(32)]
         assert prompts[1]["todos"][0]["text"] == todos_payload[0].text
+        assert prompts[0]["task"]["description"] == long_description
+        assert prompts[1]["task"]["description"] == long_description
+        # Planner 主动请求的节点详情应优先保留。
+        assert ids[50] in {d["node_id"] for d in prompts[1]["node_details"]}
+        assert "node_details" not in prompts[1]["_context"]["dropped"]
 
 
 def test_prove_goal_rejects_fact_without_activity_provenance(database_dsn):
@@ -1424,6 +1441,7 @@ def test_core_context_assembler_compresses_then_drops():
     ]
     result = ContextAssembler(500).build(sections, reserve=0)
     assert result.stats["used_bytes"] <= result.stats["budget_bytes"]
+    assert len(json.dumps(result.payload, ensure_ascii=False, separators=(",", ":")).encode()) == result.stats["used_bytes"]
     assert result.payload["essential"] == {"x": "重要"}
     assert result.payload["_context"]["compression"].get("low") == 1 or "low" in result.payload["_context"]["dropped"]
     # 高优先级(10)必须先于低优先级(30)保留；低优先级先被压缩/丢弃。
@@ -1435,3 +1453,263 @@ def test_core_context_assembler_essential_overflow_is_controlled():
     sections = [ContextSection("essential", 0, ({"text": "x" * 1000},), essential=True)]
     with pytest.raises(ContextBudgetError):
         ContextAssembler(300).build(sections, reserve=0)
+
+
+def test_planner_no_progress_threshold_becomes_needs_attention(database_dsn):
+    db = Database(database_dsn)
+    calls = []
+
+    def factory(profile, request_id):
+        p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+        async def send(key, request, schema):
+            calls.append(key)
+            draft = PlannerDraft(decision="progress", done=True, intents=[], proofs=[],
+                                 wait=WaitDraft(prerequisite_ids=[], reason=""),
+                                 reason="空规划", todos=[],
+                                 history_query="", history_offset=0, detail_node_ids=[])
+            return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                          "stop", TokenUsage(1, 1), p.config.model)
+        p._send = send
+        return p
+    def components(**runtime):
+        repo = ArtexRepository(db, runtime["graph"].store, runtime["task_id"],
+                               runtime["exploration_id"], runtime["run_id"])
+        return __import__("pentora.engine", fromlist=["Components"]).Components(
+            goals=None, planner=PlannerAgent(repo, provider_factory=factory),
+            worker=WorkerAgent(repo, provider_factory=factory), artex=True)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1),
+                     goals_factory=components)
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "连续无进展", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        app.state.exploration.create_node(
+            tid, NodeWrite(kind="goal", state="open", payload={"text": "无进展目标"}, origin="goals"))
+        app.state.tasks.control(tid, "start")
+        after = _terminal(app.state.tasks, tid)
+        assert after["status"] == "interrupted", after
+        assert after["end_reason"] == "planning_needs_attention", after
+        assert len(calls) == 3
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], task["run_id"])
+        progress = repo.get_planner_progress()
+        assert progress["state"] == "needs_attention" and progress["failures"] == 3
+
+
+def test_stale_worker_result_after_claim_takeover_is_discarded(database_dsn):
+    db = Database(database_dsn)
+    base_planner_factory = _provider_factory()
+    planner_prompts = []
+
+    def planner_factory(profile, request_id):
+        p = base_planner_factory(profile, request_id)
+        original = p._send
+        async def send(key, request, schema):
+            if request.output is PlannerDraft:
+                planner_prompts.append(json.loads(request.messages[-1].content))
+            return await original(key, request, schema)
+        p._send = send
+        return p
+
+    def worker_factory(profile, request_id):
+        p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+        async def send(key, request, schema):
+            await asyncio.sleep(6.0)
+            draft = WorkerAnswerDraft(action="observe", summary="",
+                                      payload_json="", observation_request="读取",
+                                      reason="")
+            return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                          "stop", TokenUsage(1, 1), p.config.model)
+        p._send = send
+        return p
+
+    def components(**runtime):
+        repo = ArtexRepository(db, runtime["graph"].store, runtime["task_id"],
+                               runtime["exploration_id"], runtime["run_id"])
+        return __import__("pentora.engine", fromlist=["Components"]).Components(
+            goals=None, planner=PlannerAgent(repo, provider_factory=planner_factory),
+            worker=WorkerAgent(repo, provider_factory=worker_factory,
+                               observation_tool=lambda request, item: {"value": "ok"}),
+            artex=True)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1),
+                     goals_factory=components)
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "领取权转移", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        app.state.exploration.create_node(
+            tid, NodeWrite(kind="goal", state="open", payload={"text": "转移目标"}, origin="goals"))
+        app.state.tasks.control(tid, "start")
+        running = None
+        deadline = monotonic() + 8
+        while monotonic() < deadline:
+            with app.state.database.connect() as conn:
+                running = conn.execute(
+                    "SELECT id,state FROM exploration_nodes WHERE exploration_id=(SELECT exploration_id FROM tasks WHERE id=%s) "
+                    "AND kind='intent' AND state='running'", (tid,)).fetchone()
+            if running:
+                break
+            sleep(0.05)
+        assert running is not None
+        task = app.state.tasks.detail(tid)
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], task["run_id"])
+        with app.state.database.connect() as conn:
+            conn.execute("UPDATE exploration_nodes SET last_heartbeat_at=now()-interval '1 hour' WHERE id=%s",
+                         (running["id"],))
+        takeover = repo.claim_next("new-owner")
+        assert takeover is not None and takeover.intent_id == running["id"]
+        # 心跳先发现 claim 失效并取消 Worker；事件 detail 必须明确是 claim_lost。
+        deadline = monotonic() + 6
+        seen_claim_lost = False
+        while monotonic() < deadline:
+            for prompt in planner_prompts:
+                if any(t.get("detail") == "claim_lost" for t in prompt.get("triggers", [])):
+                    seen_claim_lost = True
+                    break
+            if seen_claim_lost:
+                break
+            sleep(0.05)
+        assert seen_claim_lost is True
+        assert app.state.tasks.detail(tid)["status"] == "running"
+        app.state.tasks.control(tid, "stop", "cleanup")
+
+
+def test_planning_interrupted_can_resume_and_complete(database_dsn):
+    db = Database(database_dsn)
+    base_factory = _provider_factory()
+    planning_calls = []
+
+    def factory(profile, request_id):
+        p = base_factory(profile, request_id)
+        original = p._send
+        async def send(key, request, schema):
+            if request.output is PlannerDraft:
+                planning_calls.append(key)
+                if len(planning_calls) <= 3:
+                    draft = PlannerDraft(decision="progress", done=True, intents=[], proofs=[],
+                                         wait=WaitDraft(prerequisite_ids=[], reason=""),
+                                         reason="空规划", todos=[],
+                                         history_query="", history_offset=0, detail_node_ids=[])
+                    return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                                  "stop", TokenUsage(1, 1), p.config.model)
+            return await original(key, request, schema)
+        p._send = send
+        return p
+
+    def components(**runtime):
+        repo = ArtexRepository(db, runtime["graph"].store, runtime["task_id"],
+                               runtime["exploration_id"], runtime["run_id"])
+        return __import__("pentora.engine", fromlist=["Components"]).Components(
+            goals=None, planner=PlannerAgent(repo, provider_factory=factory),
+            worker=WorkerAgent(repo, provider_factory=factory,
+                               evidence_verifier=lambda item, summary, payload, observations: {
+                                   "accepted": payload == {"ok": True} and bool(observations),
+                                   "provenance": "observed", "confidence": "observed"},
+                               observation_tool=lambda request, item: {"value": "observed"}),
+            artex=True)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1),
+                     goals_factory=components)
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "恢复后完成", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        app.state.exploration.create_node(
+            tid, NodeWrite(kind="goal", state="open", payload={"text": "恢复目标"}, origin="goals"))
+        app.state.tasks.control(tid, "start")
+        interrupted = _terminal(app.state.tasks, tid)
+        assert interrupted["status"] == "interrupted", interrupted
+        assert interrupted["end_reason"] == "planning_needs_attention", interrupted
+        task = app.state.tasks.detail(tid)
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], task["run_id"])
+        progress = repo.get_planner_progress()
+        assert progress["state"] == "needs_attention" and progress["failures"] == 3
+        resumed = app.state.tasks.control(tid, "resume")
+        assert resumed.status == "running"
+        final = _terminal(app.state.tasks, tid)
+        assert final["status"] == "completed", final
+        assert len(planning_calls) >= 4
+        progress = repo.get_planner_progress()
+        assert progress["failures"] == 0
+
+
+def test_future_work_does_not_block_planner_recovery(database_dsn):
+    from datetime import datetime, timedelta, timezone
+    db = Database(database_dsn)
+    calls = []
+
+    def factory(profile, request_id):
+        p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+        async def send(key, request, schema):
+            calls.append(key)
+            draft = PlannerDraft(decision="progress", done=True, intents=[], proofs=[],
+                                 wait=WaitDraft(prerequisite_ids=[], reason=""),
+                                 reason="空规划", todos=[],
+                                 history_query="", history_offset=0, detail_node_ids=[])
+            return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                          "stop", TokenUsage(1, 1), p.config.model)
+        p._send = send
+        return p
+
+    def components(**runtime):
+        repo = ArtexRepository(db, runtime["graph"].store, runtime["task_id"],
+                               runtime["exploration_id"], runtime["run_id"])
+        return __import__("pentora.engine", fromlist=["Components"]).Components(
+            goals=None, planner=PlannerAgent(repo, provider_factory=factory),
+            worker=WorkerAgent(repo, provider_factory=factory), artex=True)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1),
+                     goals_factory=components)
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "未来工作计划恢复", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        app.state.exploration.create_node(
+            tid, NodeWrite(kind="goal", state="open", payload={"text": "未来目标"}, origin="goals"))
+        due = datetime.now(timezone.utc) + timedelta(hours=1)
+        app.state.exploration.create_node(
+            tid, NodeWrite(kind="intent", state="open",
+                           payload={"summary": "一小时后执行", "not_before": due.isoformat()},
+                           origin="planner"))
+        app.state.tasks.control(tid, "start")
+        deadline = monotonic() + 5
+        while monotonic() < deadline and len(calls) < 2:
+            sleep(0.05)
+        assert len(calls) >= 2
+        assert app.state.tasks.detail(tid)["status"] in ("running", "interrupted")
+        app.state.tasks.control(tid, "stop", "cleanup")
+
+
+def test_kill_intent_sets_completed_at_and_clears_reason(database_dsn):
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "停止字段", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        node = app.state.exploration.create_node(
+            tid, NodeWrite(kind="intent", state="open", payload={"summary": "待停止"}, origin="planner"))
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+        assert repo.kill_intent(node["id"], "直接停止") is True
+        with app.state.database.connect() as conn:
+            row = conn.execute(
+                "SELECT state,blocked_reason,completed_at,unclaim_token FROM exploration_nodes WHERE id=%s",
+                (node["id"],)).fetchone()
+            assert row["state"] == "stopped"
+            assert row["blocked_reason"] is None
+            assert row["completed_at"] is not None
+            assert row["unclaim_token"] is None

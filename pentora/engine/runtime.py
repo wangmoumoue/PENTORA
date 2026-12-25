@@ -312,7 +312,6 @@ class EngineRuntime:
         planner = self.agents.planner
         planner.wake_callback = self.artex_wake.set
         repo = planner.repository
-        no_progress = 0
         goals_ready = getattr(self.agents, "goals", None) is None
         try:
             event = await self.event_queue.get()
@@ -339,9 +338,10 @@ class EngineRuntime:
                             and event.kind in ("recheck", "planning_recovery")):
                         fp = await asyncio.to_thread(repo.planning_fingerprint)
                         if progress.get("fingerprint") == fp:
-                            has_work = await asyncio.to_thread(repo.has_work)
+                            has_active = (await asyncio.to_thread(repo.has_ready_work)
+                                          or await asyncio.to_thread(repo.has_running_work))
                             timeout = 0.5
-                            if not has_work:
+                            if not has_active:
                                 from datetime import datetime, timezone
                                 raw = progress.get("next_check_at")
                                 due = datetime.fromisoformat(raw) if raw else None
@@ -387,23 +387,18 @@ class EngineRuntime:
                     self.planning = False
                     self._check_pause()
                 if result.kind == "no_progress":
-                    if await asyncio.to_thread(repo.has_work):
-                        # Planner 暂时没有新动作，但 Worker 仍在有效工作：不能失败。
-                        no_progress = 0
+                    if (await asyncio.to_thread(repo.has_ready_work)
+                            or await asyncio.to_thread(repo.has_running_work)):
+                        # Planner 暂时没有新动作，但仍有可执行/运行中工作：不能失败。
                         self.artex_wake.set()
                         try:
                             event = await asyncio.wait_for(self.event_queue.get(), timeout=0.2)
                         except TimeoutError:
                             event = EngineEvent(self.run_id, "recheck")
                         continue
-                    no_progress += 1
-                    if no_progress == 1:
-                        event = EngineEvent(self.run_id, "planning_recovery")
-                        continue
-                    self.error = "planning_no_progress"
-                    self.finish("failed")
-                    return
-                no_progress = 0
+                    # 连续无进展由持久化 planner_progress.failures 判定；达到阈值时 Planner 返回 review。
+                    event = EngineEvent(self.run_id, "planning_recovery")
+                    continue
                 if result.kind == "review":
                     self.error = result.reason_code or "planning_review"
                     # 人工复核不是任务失败：映射为 interrupted（任务状态 paused），允许人工 resume。
@@ -521,6 +516,7 @@ class EngineRuntime:
             beat = asyncio.create_task(heartbeat())
             result = None
             interrupted = {}
+            final_detail = None
             try:
                 await self._admit(verify=True, work=work)
                 result = await self.agents.worker.execute(item)
@@ -542,10 +538,16 @@ class EngineRuntime:
                     except Exception:
                         settled = False
                     if not settled:
-                        self.error = "worker_settle_failed"
-                        self.finish("failed")
-                        return
-                    interrupted = await asyncio.to_thread(repo.latest_settlement, item.intent_id)
+                        if not await asyncio.to_thread(repo.claim_is_current, item.intent_id, item.token):
+                            final_detail = "claim_lost"
+                        else:
+                            self.error = "worker_settle_failed"
+                            self.finish("failed")
+                            return
+                    else:
+                        interrupted = await asyncio.to_thread(repo.latest_settlement, item.intent_id)
+                elif work.cancel_reason == "claim_lost":
+                    final_detail = "claim_lost"
                 elif work.cancel_reason != "claim_lost":
                     # 停止/超时/授权撤销：释放 running + token，避免数据库残留。
                     try:
@@ -554,11 +556,15 @@ class EngineRuntime:
                     except Exception:
                         settled = False
                     if not settled:
-                        self.error = "worker_settle_failed"
-                        if work.cancel_reason == "worker_killed":
-                            self.finish("failed")
-                            return
-                    interrupted = await asyncio.to_thread(repo.latest_settlement, item.intent_id)
+                        if await asyncio.to_thread(repo.claim_is_current, item.intent_id, item.token):
+                            self.error = "worker_settle_failed"
+                            if work.cancel_reason == "worker_killed":
+                                self.finish("failed")
+                                return
+                        else:
+                            final_detail = "claim_lost"
+                    else:
+                        interrupted = await asyncio.to_thread(repo.latest_settlement, item.intent_id)
                     # 单个 Worker 被人工 kill 只结束该工作，Task 继续运行；整体停止仍向上传播。
                     if work.cancel_reason != "worker_killed":
                         raise
@@ -569,9 +575,13 @@ class EngineRuntime:
                 except Exception:
                     settled = False
                 if not settled:
-                    self.error = "worker_settle_failed"
-                    self.finish("failed")
-                    return
+                    if not await asyncio.to_thread(repo.claim_is_current, item.intent_id, item.token):
+                        # claim 已转移给新 Worker：旧结果必须丢弃，不能因此终止整个 Task。
+                        final_detail = "claim_lost"
+                    else:
+                        self.error = "worker_settle_failed"
+                        self.finish("failed")
+                        return
             finally:
                 stop_beat.set()
                 beat.cancel()
@@ -586,7 +596,8 @@ class EngineRuntime:
                                     else (counts.get("observations", 0) if counts else 0))
                     self.event_queue.put_nowait(EngineEvent(
                         self.run_id, "worker_result", work_id=item.intent_id,
-                        detail=result.reason_code if result is not None else "worker_interrupted",
+                        detail=(result.reason_code if result is not None
+                                else (final_detail or "worker_interrupted")),
                         evidence_id=result.evidence_id if result is not None else None,
                         write_counts=counts, observations=observations,
                         fact_ids=tuple(getattr(result, "fact_ids", ())) if result is not None else ()))

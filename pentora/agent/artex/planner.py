@@ -176,9 +176,17 @@ class PlannerAgent:
                           or await asyncio.to_thread(self.repository.has_ready_work))
         if total_intents == 0 and total_proofs == 0 and not state_progress:
             from datetime import datetime, timedelta, timezone
-            failures = (previous_progress.get("failures", 0) + 1) if previous_progress else 1
-            next_check = datetime.now(timezone.utc) + timedelta(seconds=1)
             last_fingerprint = await asyncio.to_thread(self.repository.planning_fingerprint)
+            prev = previous_progress or {}
+            same = prev.get("fingerprint") == last_fingerprint
+            failures = (int(prev.get("failures", 0)) + 1) if same else 1
+            if failures >= 3:
+                await asyncio.to_thread(self.repository.set_planner_progress,
+                                        "needs_attention", "planning_no_progress",
+                                        last_fingerprint, failures, None)
+                self.error = "planning_needs_attention"
+                return PlannerRoundResult("review", "planning_needs_attention")
+            next_check = datetime.now(timezone.utc) + timedelta(seconds=1)
             await asyncio.to_thread(self.repository.set_planner_progress,
                                     "stalled", "planning_no_progress", last_fingerprint,
                                     failures, next_check)

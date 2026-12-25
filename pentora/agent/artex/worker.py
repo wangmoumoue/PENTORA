@@ -337,4 +337,10 @@ class WorkerAgent:
             {"tokens": used_tokens, "tool_calls": used_tool_calls},
             {"observations": len(observations), "facts": len(fact_ids),
              "findings": finding_count, "assets": asset_count}, item.intent_id)
+        if reason in ("worker_turn_limit", "worker_budget_exhausted"):
+            ok = await asyncio.to_thread(self.repository.settle, item.intent_id, item.token,
+                                         "exhausted", reason)
+            if not ok:
+                raise ArtexError("claim_lost")
+            return make_result("exhausted", reason)
         return await blocked(reason)

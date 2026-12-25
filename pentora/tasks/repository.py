@@ -14,7 +14,7 @@ SELECT_TASK = """
     SELECT t.*, r.id AS run_id,
         CASE WHEN t.status='done' AND r.state IN ('stopped','interrupted') THEN 'stopped'
              WHEN t.status='done' THEN 'completed'
-             WHEN t.status='paused' AND t.end_reason='interrupted' THEN 'interrupted'
+             WHEN t.status='paused' AND t.end_reason IN ('interrupted','planning_review','planning_needs_attention','planning_context_too_large') THEN 'interrupted'
              ELSE t.status END AS logical_status
     FROM tasks t LEFT JOIN LATERAL (
         SELECT id,state FROM agent_runs WHERE task_id=t.id ORDER BY id DESC LIMIT 1

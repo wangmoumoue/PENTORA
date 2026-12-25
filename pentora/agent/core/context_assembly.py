@@ -71,8 +71,14 @@ class ContextAssembler:
                 dropped=sorted(dropped),
                 compression={k: levels[k] for k in names
                              if k not in dropped and levels[k] > 0})
-            payload["_context"]["assembled_bytes"] = self._measure(payload)
-            payload["_context"]["used_bytes"] = payload["_context"]["assembled_bytes"]
+            # 统计字段自身也占字节；迭代到固定点，保证 used_bytes 等于实际序列化大小。
+            for _ in range(8):
+                size = self._measure(payload)
+                ctx = payload["_context"]
+                if ctx["assembled_bytes"] == size and ctx["used_bytes"] == size:
+                    break
+                ctx["assembled_bytes"] = size
+                ctx["used_bytes"] = size
             return payload
 
         def variant_bytes(s):

@@ -528,7 +528,8 @@ class ArtexRepository:
         with self.database.connect() as conn:
             cur = conn.execute(
                 "UPDATE exploration_nodes SET state='stopped', blocked_reason=NULL, owner=NULL, "
-                "unclaim_token=NULL, content_version=content_version+1 "
+                "unclaim_token=NULL, completed_at=COALESCE(completed_at, now()), "
+                "content_version=content_version+1 "
                 "WHERE exploration_id=%s AND id=%s AND kind='intent' "
                 "AND state IN ('open','running','paused','blocked')",
                 (self.exploration_id, intent_id),
@@ -712,6 +713,14 @@ class ArtexRepository:
             ).fetchall()
         return [{"src_id": r["src_id"], "rel": r["rel"], "dst_id": r["dst_id"]} for r in rows]
 
+    def has_running_work(self) -> bool:
+        with self.database.connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM exploration_nodes WHERE exploration_id=%s AND kind='intent' "
+                "AND state='running' LIMIT 1", (self.exploration_id,)
+            ).fetchone()
+        return row is not None
+
     def has_ready_work(self) -> bool:
         """当前可立即领取的 open Intent 是否存在（不把未来定时任务算作 ready）。"""
         with self.database.connect() as conn:
@@ -817,6 +826,15 @@ class ArtexRepository:
                     return WorkerInput(row["id"], token, str(payload.get("summary", "")), payload, owner)
         return None
 
+    def claim_is_current(self, intent_id: int, token: str) -> bool:
+        with self.database.connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM exploration_nodes WHERE exploration_id=%s AND id=%s "
+                "AND kind='intent' AND state='running' AND unclaim_token=%s",
+                (self.exploration_id, intent_id, token),
+            ).fetchone()
+        return row is not None
+
     def heartbeat(self, intent_id: int, token: str, owner: str) -> bool:
         with self.database.connect() as conn:
             cur = conn.execute(
@@ -835,7 +853,9 @@ class ArtexRepository:
                 "completed_at=CASE WHEN %s THEN COALESCE(completed_at, now()) ELSE completed_at END, "
                 "unclaim_token=NULL, last_heartbeat_at=now(), content_version=content_version+1 "
                 "WHERE id=%s AND exploration_id=%s AND kind='intent' AND state='running' AND unclaim_token=%s",
-                (state, reason or None, state == "done", intent_id, self.exploration_id, token),
+                (state, (reason or None) if state == "blocked" else None,
+                 state in ("done", "exhausted", "stopped"),
+                 intent_id, self.exploration_id, token),
             )
             if cur.rowcount != 1:
                 return False
@@ -907,9 +927,10 @@ class ArtexRepository:
             self._edge(conn, intent_id, "yields", fact["id"])
             conn.execute(
                 "UPDATE exploration_nodes SET state=%s, blocked_reason=%s, "
-                "completed_at=CASE WHEN %s THEN now() ELSE completed_at END, unclaim_token=NULL, "
-                "last_heartbeat_at=now(), content_version=content_version+1 WHERE id=%s",
-                (settle_state, blocked_reason or None, settle_state == "done", intent_id),
+                "completed_at=CASE WHEN %s THEN COALESCE(completed_at, now()) ELSE completed_at END, "
+                "unclaim_token=NULL, last_heartbeat_at=now(), content_version=content_version+1 WHERE id=%s",
+                (settle_state, (blocked_reason or None) if settle_state == "blocked" else None,
+                 settle_state in ("done", "exhausted", "stopped"), intent_id),
             )
             self.store.log_activity(
                 conn, self.exploration_id, "intent_result", "Worker 写入 Fact",

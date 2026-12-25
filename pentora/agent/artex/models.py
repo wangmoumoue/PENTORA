@@ -124,7 +124,7 @@ class WorkerInput:
 
 @dataclass(frozen=True)
 class WorkerResult:
-    state: Literal["done", "blocked", "stopped"]
+    state: Literal["done", "blocked", "stopped", "exhausted"]
     reason_code: str = ""
     evidence_id: int | None = None
     observations: int = 0

@@ -267,6 +267,13 @@ class TaskService:
                 task.run_id = run_id
                 rt = self.manager.get(task.id)
                 self.repo.new_run(conn, task, rt.max_workers if rt and rt.run_id == run_id else 1)
+            if action == "resume":
+                # 人工恢复规划中断：重置持久化规划恢复状态，允许新的 run 重新规划。
+                conn.execute(
+                    "UPDATE planner_progress SET state='active', reason='manual_resume', failures=0, "
+                    "next_check_at=NULL, updated_at=now() WHERE exploration_id=%s",
+                    (task.exploration_id,),
+                )
             if status:
                 requested = ""
                 if action in ("stop", "interrupt", "delete") and status not in (S.STOPPED, S.INTERRUPTED):

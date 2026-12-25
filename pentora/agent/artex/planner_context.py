@@ -97,8 +97,8 @@ class PlannerContextBuilder:
         }
         page_min = {k: page_raw.get(k) for k in ("offset", "limit", "query", "fact_total")}
 
-        def goal_items(limit):
-            return [{"goal_id": g.node_id, "text": _clip(g.text, limit), "state": g.state}
+        def goal_items():
+            return [{"goal_id": g.node_id, "text": g.text, "state": g.state}
                     for g in goals]
 
         trigger_full = [dict(kind=t.kind, intent_id=t.intent_id, goal_id=t.goal_id,
@@ -111,14 +111,14 @@ class PlannerContextBuilder:
 
         sections = [
             ContextSection("turn", 0, ({"turn": turn},), essential=True),
+            # 必需分区进入装配器前不做预先截断；空间不足时由预算器受控升级，不静默丢尾部。
             ContextSection("task", 0, ({
-                "goal": _clip(task_context.get("goal", ""), 500),
-                "description": _clip(task_context.get("description", ""), 600),
-                "constraints": [{"kind": c.get("kind", ""),
-                                 "text": _clip(c.get("text", ""), 200)}
+                "goal": task_context.get("goal", ""),
+                "description": task_context.get("description", ""),
+                "constraints": [{"kind": c.get("kind", ""), "text": c.get("text", "")}
                                 for c in task_context.get("constraints", [])],
             },), essential=True),
-            ContextSection("goals", 0, (goal_items(240), goal_items(100),), essential=True),
+            ContextSection("goals", 0, (goal_items(),), essential=True),
             ContextSection("planner_progress", 0, (previous_progress,), essential=True),
             ContextSection("feedback", 0, ({"feedback": _clip(feedback, 300)},), essential=True),
             ContextSection("triggers", 0, (trigger_full, trigger_min), essential=True),
@@ -154,7 +154,8 @@ class PlannerContextBuilder:
             # Todo 是跨轮规划记忆：必须是必需且无损，不能被压缩裁剪或丢弃。
             ContextSection("todos", 0, ([_todo_item(t) for t in todos],), essential=True),
             ContextSection("history_page", 20, (page_full, page_compact, page_min)),
-            ContextSection("node_details", 20, (
+            # Planner 主动请求的节点详情优先于普通预加载历史/关系。
+            ContextSection("node_details", 5, (
                 [_compact_detail(d, 800) for d in details],
                 [_compact_detail(d, 300) for d in details],
                 [{"node_id": d.get("node_id"), "kind": d.get("kind"),
