@@ -126,6 +126,11 @@ class TaskService:
     def edit(self, task_id, data):
         with self._command(task_id, "edit"), self.repo.transaction() as conn:
             task = self.repo.get(conn, task_id, lock=True)
+            if "llm_profile_id" in data.model_fields_set:
+                # 运行中/持有活跃 Runtime 的暂停任务不可换模型；中断或未启动任务可重新绑定。
+                if task.status in ACTIVE:
+                    raise Conflict("stop active run before changing model profile")
+                self.repo.validate_profile(conn, data.llm_profile_id)
             result = self.repo.edit(conn, task, data)
             self.repo.audit(conn, result, "edit", task.status)
             return result
@@ -295,7 +300,9 @@ class TaskService:
             elif outcome not in FINAL and outcome != S.INTERRUPTED:
                 outcome = S.FAILED
             if (outcome == S.INTERRUPTED and not reason and rt.control.summary
-                    and rt.control.summary.get("error") in ("planning_review", "planning_needs_attention")):
+                    and rt.control.summary.get("error") in (
+                        "planning_review", "planning_needs_attention",
+                        "planning_context_too_large", "goal_model_unavailable")):
                 reason = rt.control.summary["error"]
             if action == "delete":
                 self.manager.invoke(rt, "close")

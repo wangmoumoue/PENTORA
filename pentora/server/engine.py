@@ -1,5 +1,7 @@
 """将任务执行器协议与引擎装配在一起，生产启动不导入测试替身。"""
 
+from dataclasses import replace
+
 from pentora.engine import ControlUnknown, Engine
 from pentora.graphs.asset.service import AssetService
 from pentora.tasks.manager import TaskManager
@@ -107,6 +109,8 @@ def assemble_engine(database, exploration, repository, config=None, agent_factor
                                     assets=engine.asset_service)
         elif agent_factory:
             agents = agent_factory(task_id, run_id, engine.exploration_service, engine.asset_service)
+        if agents is not None and getattr(agents, "artex", False):
+            agents = replace(agents, runtime_config=runtime_config)
 
         def authorize():
             # 工作准入复用任务仓储，用独立短连接核对本批次的授权与约束。
@@ -158,14 +162,17 @@ def default_artex_factory():
         from pentora.llm import OpenAIProvider, ProviderConfig
         database = runtime["tasks"].repo.exploration.db
         profile_id = runtime["config"].llm_profile_id
+        from pentora.agent.artex.goals import GoalProviderUnavailable
         def provider_factory(_profile, request_id):
+            if profile_id is None:
+                raise GoalProviderUnavailable("no LLM profile configured")
             with database.connect() as conn:
                 row = conn.execute(
                     "SELECT id,format,model,base_url,api_key FROM llm_profiles WHERE id=%s",
                     (profile_id,),
                 ).fetchone()
             if row is None or row["format"] != "openai":
-                raise ValueError("ARTEX 当前仅支持 openai LLM profile")
+                raise GoalProviderUnavailable("no available ARTEX provider")
             return OpenAIProvider(ProviderConfig(row["model"], profile_id=row["id"]),
                                   api_key=row["api_key"] or "", base_url=row["base_url"] or "")
         from pentora.agent.artex.defaults import (

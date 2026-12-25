@@ -91,6 +91,7 @@ class Components:
     checkpointed_worker: bool = False
     # ARTEX 风格调度：Engine 持有 Planner 轮次、claim 与 Worker 槽位。
     artex: bool = False
+    runtime_config: object | None = None
 
 
 @dataclass(frozen=True)

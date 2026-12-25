@@ -540,7 +540,134 @@ class ArtexRepository:
                                     node_id=intent_id, metadata={"run_id": self.run_id, "reason": reason})
             return True
 
-    def set_goals(self, items):
+    @staticmethod
+    def _scope_row_covers(existing, candidate):
+        """ARTEX scopeRowCovers 等价：已声明范围是否覆盖候选范围。"""
+        import ipaddress
+        ek, ck = existing["kind"], candidate["kind"]
+        ed, cd = existing["domain"] or "", candidate["domain"] or ""
+        if ck in ("root_domain", "subdomain"):
+            if not ed or not cd:
+                return False
+            if ek == "root_domain":
+                return cd == ed or cd.endswith("." + ed)
+            if ek == "subdomain":
+                return cd == ed
+            return False
+        if ck in ("ip", "cidr"):
+            en, cn = existing["net"], candidate["net"]
+            if not en or not cn:
+                return False
+            try:
+                e = ipaddress.ip_network(str(en))
+                c = ipaddress.ip_network(str(cn))
+            except ValueError:
+                return False
+            return e.version == c.version and e.prefixlen <= c.prefixlen and c.subnet_of(e)
+        return ek == ck and str(existing["value"] or "").lower() == str(candidate["value"] or "").lower()
+
+    def add_goal_scopes(self, scopes):
+        """登记 GoalAgent 提取的资产范围提议：source=agent、approved=False，绝不自动扩权。"""
+        from pentora.graphs.asset.models import ScopeWrite
+        from pentora.graphs.asset.scope import ScopeStore
+        store = ScopeStore(self.database, company=False)
+        added, skipped = [], []
+        with self.database.connect() as conn:
+            existing_rows = conn.execute(
+                "SELECT id,kind,company_id,domain,net::text AS net,value,source FROM task_scope "
+                "WHERE task_id=%s", (self.task_id,)
+            ).fetchall()
+            existing_ids = {r["id"] for r in existing_rows}
+            declared = [r for r in existing_rows if r["source"] != "auto"]
+            for kind, value, reason in scopes:
+                try:
+                    row = store.save_in(
+                        conn, self.task_id,
+                        ScopeWrite(kind=str(kind), value=str(value), reason=str(reason or "")),
+                        source="agent", approved_by_operator=False,
+                    )
+                    if row["id"] not in existing_ids:
+                        # 新建 agent scope：按 ARTEX isScopeExpansion 计算 expanded。
+                        expanded = bool(declared) and not any(
+                            self._scope_row_covers(r, row) for r in declared)
+                        conn.execute("UPDATE task_scope SET expanded=%s WHERE id=%s",
+                                     (expanded, row["id"]))
+                        added.append(row["id"])
+                except Exception:
+                    skipped.append({"kind": str(kind), "value": str(value)})
+            if added or skipped:
+                self.store.log_activity(
+                    conn, self.exploration_id, "goals_scope_proposals", "Goals 提议资产范围",
+                    metadata={"run_id": self.run_id, "scope_ids": added, "skipped": skipped,
+                              "approved_by_operator": False},
+                )
+        return tuple(added)
+
+    def add_goal_constraints(self, constraints):
+        """持久化 GoalsAgent 提取的 allow/deny 约束；按 kind+text 去重。"""
+        added = []
+        with self.database.connect() as conn:
+            rows = conn.execute(
+                "SELECT kind,text FROM task_constraints WHERE exploration_id=%s",
+                (self.exploration_id,)
+            ).fetchall()
+            seen = {(r["kind"], r["text"]) for r in rows}
+            for kind, text in constraints:
+                kind = str(kind)
+                text = str(text).strip()
+                if kind not in ("allow", "deny") or not text or len(text) > 500:
+                    raise ArtexError("invalid_constraint")
+                if (kind, text) in seen:
+                    continue
+                row = conn.execute(
+                    "INSERT INTO task_constraints(exploration_id,kind,text,origin) "
+                    "VALUES (%s,%s,%s,'goals') RETURNING id",
+                    (self.exploration_id, kind, text),
+                ).fetchone()
+                seen.add((kind, text))
+                added.append(row["id"])
+            if added:
+                self.store.log_activity(
+                    conn, self.exploration_id, "goals_constraints", "Goals 提取操作约束",
+                    metadata={"run_id": self.run_id, "constraint_ids": added},
+                )
+        return tuple(added)
+
+    def goals_were_initialized(self) -> bool:
+        with self.database.connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM activity WHERE exploration_id=%s "
+                "AND kind IN ('goals_initialized','goals_fallback') LIMIT 1",
+                (self.exploration_id,)
+            ).fetchone()
+        return row is not None
+
+    def constraint_pairs(self):
+        with self.database.connect() as conn:
+            rows = conn.execute(
+                "SELECT kind,text FROM task_constraints WHERE exploration_id=%s ORDER BY id",
+                (self.exploration_id,)
+            ).fetchall()
+        return tuple((r["kind"], r["text"]) for r in rows)
+
+    def seed_raw_goal(self, text: str) -> int:
+        """无 LLM Provider 时的 ARTEX 兜底：写入 system 来源原始 Goal 并关联 spawns。"""
+        raw = str(text or "").strip()
+        if not raw:
+            raise ArtexError("invalid_goal")
+        with self.database.connect() as conn:
+            row = self.store.insert_node(
+                conn, self.exploration_id, "goal", "open",
+                {"text": raw, "vulnclass": ""}, origin="system",
+            )
+            self.store.spawn_goal(conn, self.exploration_id, row["id"])
+            self.store.log_activity(
+                conn, self.exploration_id, "goals_fallback", "无模型：原始目标兜底",
+                metadata={"run_id": self.run_id, "goal_ids": [row["id"]], "fallback": True},
+            )
+        return row["id"]
+
+    def set_goals(self, items, *, initialized: bool = False):
         ids = []
         with self.database.connect() as conn:
             for text, vulnclass in items:
@@ -548,10 +675,14 @@ class ArtexRepository:
                     conn, self.exploration_id, "goal", "open",
                     {"text": text, "vulnclass": vulnclass}, origin="goals",
                 )
+                self.store.spawn_goal(conn, self.exploration_id, row["id"])
                 ids.append(row["id"])
+            # 只有 GoalsAgent 完整分解成功才写初始化完成标记；人工/MainAgent 新增 Goal 不得冒充初始化。
+            kind = "goals_initialized" if initialized else "goals_added"
+            summary = "Goals 初始化完成" if initialized else "新增 Goal"
             self.store.log_activity(
-                conn, self.exploration_id, "goals_initialized", "Goals 初始化完成",
-                metadata={"run_id": self.run_id, "goal_ids": ids},
+                conn, self.exploration_id, kind, summary,
+                metadata={"run_id": self.run_id, "goal_ids": ids, "initialized": initialized},
             )
         return tuple(ids)
 

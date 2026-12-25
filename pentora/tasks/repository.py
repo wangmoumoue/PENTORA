@@ -14,7 +14,7 @@ SELECT_TASK = """
     SELECT t.*, r.id AS run_id,
         CASE WHEN t.status='done' AND r.state IN ('stopped','interrupted') THEN 'stopped'
              WHEN t.status='done' THEN 'completed'
-             WHEN t.status='paused' AND t.end_reason IN ('interrupted','planning_review','planning_needs_attention','planning_context_too_large') THEN 'interrupted'
+             WHEN t.status='paused' AND t.end_reason IN ('interrupted','planning_review','planning_needs_attention','planning_context_too_large','goal_model_unavailable') THEN 'interrupted'
              ELSE t.status END AS logical_status
     FROM tasks t LEFT JOIN LATERAL (
         SELECT id,state FROM agent_runs WHERE task_id=t.id ORDER BY id DESC LIMIT 1
@@ -130,10 +130,17 @@ class TaskRepository:
 
     # 更新任务名称或描述，保留未指定的字段并返回最新记录。
     def edit(self, conn, task, data):
-        conn.execute(
-            "UPDATE tasks SET name=coalesce(%s,name),description=coalesce(%s,description) WHERE id=%s",
-            (data.name, data.description, task.id),
-        )
+        if "llm_profile_id" in data.model_fields_set:
+            conn.execute(
+                "UPDATE tasks SET name=coalesce(%s,name),description=coalesce(%s,description),"
+                "llm_profile_id=%s WHERE id=%s",
+                (data.name, data.description, data.llm_profile_id, task.id),
+            )
+        else:
+            conn.execute(
+                "UPDATE tasks SET name=coalesce(%s,name),description=coalesce(%s,description) WHERE id=%s",
+                (data.name, data.description, task.id),
+            )
         return self.get(conn, task.id)
 
     # 只预取序列号，执行器确认后再与任务状态一起写入批次。

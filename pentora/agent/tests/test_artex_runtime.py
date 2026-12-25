@@ -8,7 +8,7 @@ from time import monotonic, sleep
 
 from fastapi.testclient import TestClient
 
-from pentora.agent.artex.goals import GoalItemDraft, GoalsDraft, GoalsAgent
+from pentora.agent.artex.goals import ConstraintDraft, GoalItemDraft, GoalsDraft, GoalsAgent, GoalProviderUnavailable, ScopeDraft
 from pentora.agent.artex.main import MainAgent, MainDraft
 from pentora.agent.artex.models import (
     GoalProofDraft,
@@ -38,7 +38,7 @@ def _provider_factory():
 
         async def send(key, request, schema):
             if request.output is GoalsDraft:
-                draft = GoalsDraft(goals=[GoalItemDraft(text="自动生成的目标", vulnclass="")], reason="")
+                draft = GoalsDraft(constraints=[], scopes=[], goals=[GoalItemDraft(text="自动生成的目标", vulnclass="")], reason="")
                 return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
                               "stop", TokenUsage(2, 1), provider.config.model)
             if request.output is PlannerDraft:
@@ -1713,3 +1713,606 @@ def test_kill_intent_sets_completed_at_and_clears_reason(database_dsn):
             assert row["blocked_reason"] is None
             assert row["completed_at"] is not None
             assert row["unclaim_token"] is None
+
+
+def test_goals_extracts_constraints_and_dedupes(database_dsn):
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "核对仓库图书清单", "description": "仅测试 library.example.org，禁止扫描 other.example.org",
+            "timeout_seconds": 30,
+            "constraints": [{"kind": "deny", "text": "不要触碰 other.example.org"}],
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+        calls = []
+
+        def factory(profile, request_id):
+            p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+            async def send(key, request, schema):
+                calls.append(key)
+                draft = GoalsDraft(
+                    constraints=[
+                        ConstraintDraft(kind="allow", text="仅测试 library.example.org"),
+                        ConstraintDraft(kind="deny", text="不要触碰 other.example.org"),
+                        ConstraintDraft(kind="deny", text="禁止写入生产环境"),
+                    ],
+                    scopes=[ScopeDraft(kind="subdomain", value="sub.library.example.org",
+                                       reason="原文仅提到 library.example.org 的主机范围")],
+                    goals=[GoalItemDraft(text="确认仓库图书清单完整且可核对", vulnclass="")],
+                    reason="约束与最终交付")
+                return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                              "stop", TokenUsage(2, 1), p.config.model)
+            p._send = send
+            return p
+        agent = GoalsAgent(repo, provider_factory=factory)
+        ids = asyncio.run(agent.decompose())
+        assert len(ids) == 1 and agent.attempts == 1 and agent.error == ""
+        with app.state.database.connect() as conn:
+            constraints = conn.execute(
+                "SELECT kind,text,origin FROM task_constraints WHERE exploration_id=%s ORDER BY id",
+                (task["exploration_id"],)).fetchall()
+            assert [(r["kind"], r["text"]) for r in constraints] == [
+                ("deny", "不要触碰 other.example.org"),
+                ("allow", "仅测试 library.example.org"),
+                ("deny", "禁止写入生产环境"),
+            ]
+            assert constraints[1]["origin"] == "goals" and constraints[2]["origin"] == "goals"
+            scopes = conn.execute(
+                "SELECT kind,domain,source,approved_by_operator,expanded FROM task_scope "
+                "WHERE task_id=%s AND domain=%s", (tid, "sub.library.example.org")).fetchall()
+            assert len(scopes) == 1
+            assert scopes[0]["source"] == "agent" and scopes[0]["approved_by_operator"] is False
+            # 既有声明是精确 subdomain library.example.org，不含 sub.library... → expanded=true。
+            assert scopes[0]["expanded"] is True
+            spawns = conn.execute(
+                "SELECT e.src_id,e.dst_id,n.state AS src_state FROM exploration_edges e "
+                "JOIN exploration_nodes n ON n.id=e.src_id WHERE e.exploration_id=%s AND e.rel='spawns'",
+                (task["exploration_id"],)).fetchall()
+            assert len(spawns) == 1 and spawns[0]["src_state"] == "origin"
+            assert spawns[0]["dst_id"] == ids[0]
+
+
+def test_goals_contract_retries_once_and_keeps_constraints(database_dsn):
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "核对仓库", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+        calls = []
+
+        def factory(profile, request_id):
+            p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+            async def send(key, request, schema):
+                calls.append(key)
+                if len(calls) == 1:
+                    draft = GoalsDraft(constraints=[ConstraintDraft(kind="deny", text="禁止写入生产环境")],
+                                       scopes=[], goals=[], reason="先提取约束")
+                else:
+                    draft = GoalsDraft(constraints=[], scopes=[],
+                                       goals=[GoalItemDraft(text="核对仓库最终结果", vulnclass="")],
+                                       reason="重试提交目标")
+                return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                              "stop", TokenUsage(2, 1), p.config.model)
+            p._send = send
+            return p
+        agent = GoalsAgent(repo, provider_factory=factory)
+        ids = asyncio.run(agent.decompose())
+        assert len(ids) == 1 and agent.attempts == 2 and agent.error == ""
+        assert len(calls) == 2
+        with app.state.database.connect() as conn:
+            rows = conn.execute("SELECT kind,text FROM task_constraints WHERE exploration_id=%s",
+                                (task["exploration_id"],)).fetchall()
+            assert [(r["kind"], r["text"]) for r in rows] == [("deny", "禁止写入生产环境")]
+
+
+def test_goals_contract_failure_after_retry(database_dsn):
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "无法分解", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+        calls = []
+
+        def factory(profile, request_id):
+            p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+            async def send(key, request, schema):
+                calls.append(key)
+                draft = GoalsDraft(constraints=[], scopes=[], goals=[], reason="纯文本未提交")
+                return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                              "stop", TokenUsage(2, 1), p.config.model)
+            p._send = send
+            return p
+        agent = GoalsAgent(repo, provider_factory=factory)
+        assert asyncio.run(agent.decompose()) == ()
+        assert agent.attempts == 2 and agent.error == "goals_contract"
+        assert len(calls) == 2
+        with app.state.database.connect() as conn:
+            assert conn.execute("SELECT count(*) AS n FROM exploration_nodes WHERE exploration_id=%s AND kind='goal'",
+                                (task["exploration_id"],)).fetchone()["n"] == 0
+
+
+def test_goals_plain_text_output_triggers_strict_retry(database_dsn):
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "普通文本重试", "description": "任务说明：仅核对仓库全部图书，不得写入",
+            "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+        calls = []
+        prompts = []
+
+        def factory(profile, request_id):
+            p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+            async def send(key, request, schema):
+                calls.append(key)
+                prompts.append(request.messages[-1].content)
+                if len(calls) == 1:
+                    return _Reply("我会先分析，然后调用 set_goals 工具。", "stop",
+                                  TokenUsage(1, 1), p.config.model)
+                draft = GoalsDraft(constraints=[], scopes=[],
+                                   goals=[GoalItemDraft(text="普通文本重试后的最终目标", vulnclass="")],
+                                   reason="重试成功")
+                return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                              "stop", TokenUsage(1, 1), p.config.model)
+            p._send = send
+            return p
+        agent = GoalsAgent(repo, provider_factory=factory)
+        ids = asyncio.run(agent.decompose())
+        assert len(ids) == 1 and agent.attempts == 2 and agent.error == ""
+        assert len(calls) == 2
+        assert "普通文本重试" in prompts[1] and "任务说明" in prompts[1]
+
+
+def test_manual_goal_addition_does_not_mark_goals_initialized(database_dsn):
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "原始任务目标", "description": "原始任务说明",
+            "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+        # 人工在启动前补充 Goal：走普通 set_goals，不应写初始化完成标记。
+        repo.set_goals([("人工补充目标", "")])
+        assert repo.goals_were_initialized() is False
+        calls = []
+
+        def factory(profile, request_id):
+            p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+            async def send(key, request, schema):
+                calls.append(key)
+                draft = GoalsDraft(constraints=[], scopes=[],
+                                   goals=[GoalItemDraft(text="GoalAgent 分解目标", vulnclass="")],
+                                   reason="仍应执行初始化分解")
+                return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                              "stop", TokenUsage(2, 1), p.config.model)
+            p._send = send
+            return p
+        agent = GoalsAgent(repo, provider_factory=factory)
+        ids = asyncio.run(agent.decompose())
+        assert len(ids) == 1 and len(calls) == 1
+        assert repo.goals_were_initialized() is True
+        with app.state.database.connect() as conn:
+            goals = conn.execute(
+                "SELECT payload->>'text' AS text FROM exploration_nodes "
+                "WHERE exploration_id=%s AND kind='goal' ORDER BY id", (task["exploration_id"],)).fetchall()
+            assert [g["text"] for g in goals] == ["人工补充目标", "GoalAgent 分解目标"]
+            activity_kinds = [r["kind"] for r in conn.execute(
+                "SELECT kind FROM activity WHERE exploration_id=%s AND kind IN ('goals_initialized','goals_added') ORDER BY id",
+                (task["exploration_id"],)).fetchall()]
+            assert activity_kinds == ["goals_added", "goals_initialized"]
+
+
+def test_goal_constraints_do_not_revoke_authorization(database_dsn):
+    db = Database(database_dsn)
+    base_factory = _provider_factory()
+
+    def goals_factory(profile, request_id):
+        p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+        async def send(key, request, schema):
+            draft = GoalsDraft(constraints=[ConstraintDraft(kind="deny", text="禁止写入生产环境")],
+                               scopes=[],
+                               goals=[GoalItemDraft(text="完成本地材料核对", vulnclass="")],
+                               reason="提取约束并分解")
+            return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                          "stop", TokenUsage(1, 1), p.config.model)
+        p._send = send
+        return p
+
+    def components(**runtime):
+        repo = ArtexRepository(db, runtime["graph"].store, runtime["task_id"],
+                               runtime["exploration_id"], runtime["run_id"])
+        return __import__("pentora.engine", fromlist=["Components"]).Components(
+            goals=GoalsAgent(repo, provider_factory=goals_factory),
+            planner=PlannerAgent(repo, provider_factory=base_factory),
+            worker=WorkerAgent(repo, provider_factory=base_factory,
+                               evidence_verifier=lambda item, summary, payload, observations: {
+                                   "accepted": payload == {"ok": True} and bool(observations),
+                                   "provenance": "observed", "confidence": "observed"},
+                               observation_tool=lambda request, item: {"value": "observed"}),
+            artex=True)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1),
+                     goals_factory=components)
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "约束同步", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        app.state.tasks.control(tid, "start")
+        task = _terminal(app.state.tasks, tid)
+        assert task["status"] == "completed", task
+        with app.state.database.connect() as conn:
+            rows = conn.execute("SELECT kind,text,origin FROM task_constraints WHERE exploration_id=%s",
+                                (task["exploration_id"],)).fetchall()
+            assert any(r["kind"] == "deny" and r["origin"] == "goals"
+                       and r["text"] == "禁止写入生产环境" for r in rows)
+
+
+def test_worker_waits_for_goalagent_before_claiming(database_dsn):
+    db = Database(database_dsn)
+    base_factory = _provider_factory()
+    events = []
+
+    def goals_factory(profile, request_id):
+        p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+        async def send(key, request, schema):
+            events.append("goals_start")
+            await asyncio.sleep(1.0)
+            draft = GoalsDraft(constraints=[], scopes=[],
+                               goals=[GoalItemDraft(text="初始化完成后的目标", vulnclass="")],
+                               reason="慢目标分解")
+            events.append("goals_done")
+            return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                          "stop", TokenUsage(1, 1), p.config.model)
+        p._send = send
+        return p
+
+    def worker_factory(profile, request_id):
+        p = base_factory(profile, request_id)
+        original = p._send
+        async def send(key, request, schema):
+            if request.output is WorkerAnswerDraft:
+                events.append("worker")
+            return await original(key, request, schema)
+        p._send = send
+        return p
+
+    def components(**runtime):
+        repo = ArtexRepository(db, runtime["graph"].store, runtime["task_id"],
+                               runtime["exploration_id"], runtime["run_id"])
+        return __import__("pentora.engine", fromlist=["Components"]).Components(
+            goals=GoalsAgent(repo, provider_factory=goals_factory),
+            planner=PlannerAgent(repo, provider_factory=base_factory),
+            worker=WorkerAgent(repo, provider_factory=worker_factory,
+                               evidence_verifier=lambda item, summary, payload, observations: {
+                                   "accepted": payload == {"ok": True} and bool(observations),
+                                   "provenance": "observed", "confidence": "observed"},
+                               observation_tool=lambda request, item: {"value": "observed"}),
+            artex=True)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1),
+                     goals_factory=components)
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "Worker 启动顺序", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        app.state.exploration.create_node(
+            tid, NodeWrite(kind="intent", state="open", payload={"summary": "预置待处理工作"}, origin="planner"))
+        app.state.tasks.control(tid, "start")
+        task = _terminal(app.state.tasks, tid)
+        assert task["status"] == "completed", task
+        assert "worker" in events and events.index("goals_done") < events.index("worker")
+
+
+def test_goals_supports_eight_continuation_turns_before_strict_retry(database_dsn):
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "八轮目标分解", "description": "多轮提交约束后再提交最终目标",
+            "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+        calls = []
+        prompts = []
+
+        def factory(profile, request_id):
+            p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+            async def send(key, request, schema):
+                calls.append(key)
+                prompts.append(request.messages[-1].content)
+                n = len(calls)
+                if n <= 8:
+                    draft = GoalsDraft(constraints=[ConstraintDraft(kind="deny", text=f"约束{n}")],
+                                       scopes=[], goals=[], reason=f"第{n}轮先登记约束")
+                else:
+                    draft = GoalsDraft(constraints=[], scopes=[],
+                                       goals=[GoalItemDraft(text="八轮之后提交的最终目标", vulnclass="")],
+                                       reason="严格重试提交目标")
+                return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                              "stop", TokenUsage(1, 1), p.config.model)
+            p._send = send
+            return p
+        agent = GoalsAgent(repo, provider_factory=factory)
+        ids = asyncio.run(agent.decompose())
+        assert len(ids) == 1
+        assert len(calls) == 9
+        assert agent.attempts == 9 and agent.error == ""
+        assert all("八轮目标分解" in text for text in prompts)
+        with app.state.database.connect() as conn:
+            rows = conn.execute("SELECT kind,text FROM task_constraints WHERE exploration_id=%s ORDER BY id",
+                                (task["exploration_id"],)).fetchall()
+            assert [r["text"] for r in rows] == [f"约束{i}" for i in range(1, 9)]
+            goal = conn.execute("SELECT payload->>'text' AS text FROM exploration_nodes "
+                                "WHERE exploration_id=%s AND kind='goal'", (task["exploration_id"],)).fetchone()
+            assert goal["text"] == "八轮之后提交的最终目标"
+
+
+def test_goals_no_provider_seeds_system_raw_goal(database_dsn):
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "无模型时保留的原始目标", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+
+        def no_provider(profile, request_id):
+            raise GoalProviderUnavailable("no LLM profile configured")
+
+        agent = GoalsAgent(repo, provider_factory=no_provider)
+        ids = asyncio.run(agent.decompose())
+        assert len(ids) == 1 and agent.degraded is True and agent.error == ""
+        assert agent.attempts == 0
+        assert repo.goals_were_initialized() is True
+        with app.state.database.connect() as conn:
+            goal = conn.execute(
+                "SELECT id,state,origin,payload FROM exploration_nodes WHERE id=%s", (ids[0],)).fetchone()
+            assert goal["state"] == "open" and goal["origin"] == "system"
+            assert goal["payload"]["text"] == "无模型时保留的原始目标"
+            spawns = conn.execute(
+                "SELECT e.src_id,e.dst_id,n.state AS src_state FROM exploration_edges e "
+                "JOIN exploration_nodes n ON n.id=e.src_id WHERE e.exploration_id=%s AND e.rel='spawns'",
+                (task["exploration_id"],)).fetchall()
+            assert len(spawns) == 1 and spawns[0]["src_state"] == "origin"
+            assert spawns[0]["dst_id"] == ids[0]
+            kinds = [r["kind"] for r in conn.execute(
+                "SELECT kind FROM activity WHERE exploration_id=%s ORDER BY id",
+                (task["exploration_id"],)).fetchall()]
+            assert "goals_fallback" in kinds and "goals_initialized" not in kinds
+
+
+def test_engine_no_provider_pauses_resumable_then_completes(database_dsn):
+    db = Database(database_dsn)
+    base_factory = _provider_factory()
+    state = {"enabled": False}
+
+    def provider_factory(profile, request_id):
+        if not state["enabled"]:
+            raise GoalProviderUnavailable("no LLM provider configured")
+        return base_factory(profile, request_id)
+
+    def components(**runtime):
+        repo = ArtexRepository(db, runtime["graph"].store, runtime["task_id"],
+                               runtime["exploration_id"], runtime["run_id"])
+        return __import__("pentora.engine", fromlist=["Components"]).Components(
+            goals=GoalsAgent(repo, provider_factory=provider_factory),
+            planner=PlannerAgent(repo, provider_factory=provider_factory),
+            worker=WorkerAgent(repo, provider_factory=provider_factory,
+                               evidence_verifier=lambda item, summary, payload, observations: {
+                                   "accepted": payload == {"ok": True} and bool(observations),
+                                   "provenance": "observed", "confidence": "observed"},
+                               observation_tool=lambda request, item: {"value": "observed"}),
+            artex=True)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1),
+                     goals_factory=components)
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "无模型兜底后恢复并完成", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        app.state.tasks.control(tid, "start")
+        paused = _terminal(app.state.tasks, tid)
+        assert paused["status"] == "interrupted", paused
+        assert paused["end_reason"] == "goal_model_unavailable", paused
+        with app.state.database.connect() as conn:
+            goal = conn.execute("SELECT state,origin,payload FROM exploration_nodes "
+                                "WHERE exploration_id=%s AND kind='goal'", (paused["exploration_id"],)).fetchone()
+            assert goal["state"] == "open" and goal["origin"] == "system"
+            assert goal["payload"]["text"] == "无模型兜底后恢复并完成"
+        # 配置模型后 Resume：原始 Goal 保留，重新进入 Planner/Worker 并完成。
+        state["enabled"] = True
+        app.state.tasks.control(tid, "resume")
+        final = _terminal(app.state.tasks, tid)
+        assert final["status"] == "completed", final
+
+
+def test_goals_duplicate_constraints_do_not_count_as_progress(database_dsn):
+    db = Database(database_dsn)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1))
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "重复约束不算进展", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        task = app.state.tasks.detail(tid)
+        repo = ArtexRepository(db, app.state.exploration.store, tid, task["exploration_id"], 1)
+        calls = []
+
+        def factory(profile, request_id):
+            p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+            async def send(key, request, schema):
+                calls.append(key)
+                draft = GoalsDraft(constraints=[ConstraintDraft(kind="deny", text="同一约束")],
+                                   scopes=[], goals=[], reason="重复提交")
+                return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                              "stop", TokenUsage(1, 1), p.config.model)
+            p._send = send
+            return p
+        agent = GoalsAgent(repo, provider_factory=factory)
+        assert asyncio.run(agent.decompose()) == ()
+        # 第1轮新增约束=进展；第2轮重复=无进展结束正常阶段；第3轮严格重试仍重复→contract。
+        assert len(calls) == 3 and agent.attempts == 3 and agent.error == "goals_contract"
+        with app.state.database.connect() as conn:
+            rows = conn.execute("SELECT kind,text FROM task_constraints WHERE exploration_id=%s",
+                                (task["exploration_id"],)).fetchall()
+            assert [(r["kind"], r["text"]) for r in rows] == [("deny", "同一约束")]
+
+
+def test_default_factory_no_model_then_bind_profile_and_resume(database_dsn, monkeypatch):
+    from pentora.server.engine import default_artex_factory
+    base_factory = _provider_factory()
+
+    class FakeOpenAIProvider:
+        def __new__(cls, config, api_key="", base_url=""):
+            return base_factory(None, "fake-default-provider")
+
+    monkeypatch.setattr("pentora.llm.OpenAIProvider", FakeOpenAIProvider)
+    app = create_app(settings(database_dsn), engine_config=EngineConfig(workers=1),
+                     goals_factory=default_artex_factory())
+    with TestClient(app, base_url="http://localhost") as client:
+        with app.state.database.connect() as conn:
+            pid = conn.execute(
+                "INSERT INTO llm_profiles(name,format,model,base_url,api_key) "
+                "VALUES ('fake','openai','mock',NULL,NULL) RETURNING id").fetchone()["id"]
+        created = client.post("/api/tasks", json={
+            "goal": "默认工厂无模型绑定后恢复", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        app.state.tasks.control(tid, "start")
+        paused = _terminal(app.state.tasks, tid)
+        assert paused["status"] == "interrupted", paused
+        assert paused["end_reason"] == "goal_model_unavailable", paused
+        assert paused["llm_profile_id"] is None
+        patched = client.patch(f"/api/tasks/{tid}", json={"llm_profile_id": pid})
+        patched.raise_for_status()
+        assert patched.json()["llm_profile_id"] == pid
+        app.state.tasks.control(tid, "resume")
+        final = _terminal(app.state.tasks, tid)
+        assert final["status"] == "completed", final
+        assert final["llm_profile_id"] == pid
+
+
+def test_pause_during_goalagent_blocks_planner_until_resume(database_dsn):
+    db = Database(database_dsn)
+    base_factory = _provider_factory()
+    events = []
+    app_holder = {}
+
+    def goals_factory(profile, request_id):
+        p = MockLLMProvider(ProviderConfig("mock", profile_id=1), {})
+        async def send(key, request, schema):
+            events.append("goals_start")
+            rt = app_holder["app"].state.engine.active_runtime
+            deadline = monotonic() + 5
+            while rt is not None and not rt.pause_requested.is_set() and monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            events.append("goals_return")
+            draft = GoalsDraft(constraints=[], scopes=[],
+                               goals=[GoalItemDraft(text="暂停期间生成的目标", vulnclass="")],
+                               reason="暂停边界测试")
+            return _Reply(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False),
+                          "stop", TokenUsage(1, 1), p.config.model)
+        p._send = send
+        return p
+
+    def planner_factory(profile, request_id):
+        p = base_factory(profile, request_id)
+        original = p._send
+        async def send(key, request, schema):
+            if request.output is PlannerDraft:
+                events.append("planner")
+            return await original(key, request, schema)
+        p._send = send
+        return p
+
+    def components(**runtime):
+        repo = ArtexRepository(db, runtime["graph"].store, runtime["task_id"],
+                               runtime["exploration_id"], runtime["run_id"])
+        return __import__("pentora.engine", fromlist=["Components"]).Components(
+            goals=GoalsAgent(repo, provider_factory=goals_factory),
+            planner=PlannerAgent(repo, provider_factory=planner_factory),
+            worker=WorkerAgent(repo, provider_factory=base_factory,
+                               evidence_verifier=lambda item, summary, payload, observations: {
+                                   "accepted": payload == {"ok": True} and bool(observations),
+                                   "provenance": "observed", "confidence": "observed"},
+                               observation_tool=lambda request, item: {"value": "observed"}),
+            artex=True)
+    app = create_app(settings(database_dsn),
+                     engine_config=EngineConfig(workers=1, control_timeout=0.45),
+                     goals_factory=components)
+    app_holder["app"] = app
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/tasks", json={
+            "goal": "GoalAgent 期间暂停", "timeout_seconds": 30,
+            "scope": [{"kind": "subdomain", "value": "library.example.org"}],
+        })
+        created.raise_for_status()
+        tid = created.json()["id"]
+        app.state.tasks.control(tid, "start")
+        deadline = monotonic() + 5
+        while "goals_start" not in events and monotonic() < deadline:
+            sleep(0.01)
+        assert "goals_start" in events
+        paused = app.state.tasks.control(tid, "pause")
+        assert paused.status == "paused"
+        sleep(0.6)
+        # GoalAgent 已完成，但暂停已确认：不得调用 Planner，也不得写入 Intent。
+        assert "goals_return" in events
+        assert "planner" not in events
+        assert app.state.tasks.detail(tid)["status"] == "paused"
+        with app.state.database.connect() as conn:
+            n = conn.execute("SELECT count(*) AS n FROM exploration_nodes "
+                             "WHERE exploration_id=%s AND kind='intent'",
+                             (paused.exploration_id,)).fetchone()["n"]
+            assert n == 0
+        # Resume 后 Planner 才被放行，并最终完成任务。
+        app.state.tasks.control(tid, "resume")
+        final = _terminal(app.state.tasks, tid)
+        assert final["status"] == "completed", final
+        assert "planner" in events

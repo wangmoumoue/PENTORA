@@ -67,14 +67,16 @@ class TaskCreateRequest(RequestBody):
     constraints: list[Constraint] = Field(default_factory=list, max_length=100)
 
 
-class TaskEditRequest(RequestBody): #修改任务名称或者描述
+class TaskEditRequest(RequestBody): #修改任务名称、描述或重新绑定模型配置
     name: Label | None = None
     description: Description | None = None
+    llm_profile_id: PositiveID | None = None
 
     @model_validator(mode="after")#字段校验通过后，执行下面函数，校验是根据定义的字段类型等约束校验
     def check_changes(self):
-        if self.name is None and self.description is None:
-            raise ValueError("supply a name or description")
+        if (self.name is None and self.description is None
+                and "llm_profile_id" not in self.model_fields_set):
+            raise ValueError("supply a name, description or llm_profile_id")
         return self
 
 

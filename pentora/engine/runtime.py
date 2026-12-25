@@ -80,6 +80,7 @@ class EngineRuntime:
         self.paused = Event()
         self.pause_requested = Event()
         self.artex_wake = asyncio.Event()
+        self.artex_goals_ready = None
         self.artex_claiming = 0
 
     def _run(self):
@@ -97,8 +98,11 @@ class EngineRuntime:
 
     async def _serve(self):
         self.loop = asyncio.get_running_loop()
+        self.artex_goals_ready = asyncio.Event()
         try:
             if self.agents is not None and getattr(self.agents, "artex", False):
+                if getattr(self.agents, "goals", None) is None:
+                    self.artex_goals_ready.set()
                 self._spawn(self._artex_planner, "artex-planner")
                 for index in range(self.config.workers):
                     self._spawn(lambda index=index: self._artex_worker(index), f"artex-worker-{index}")
@@ -314,6 +318,8 @@ class EngineRuntime:
         repo = planner.repository
         goals_ready = getattr(self.agents, "goals", None) is None
         try:
+            if goals_ready and self.artex_goals_ready is not None:
+                self.artex_goals_ready.set()
             event = await self.event_queue.get()
             while not self.ending.is_set():
                 await self._admit(verify=True)
@@ -325,10 +331,23 @@ class EngineRuntime:
                         self.planning = False
                         self._check_pause()
                     if not goal_ids:
-                        self.error = "goals_empty"
+                        self.error = getattr(self.agents.goals, "error", "") or "goals_empty"
                         self.finish("failed")
                         return
+                    # GoalAgent 可能新增操作约束：重新加载运行时约束后再放行 Planner/Worker。
+                    self._sync_goal_constraints(repo)
+                    if getattr(self.agents.goals, "degraded", False):
+                        # 无模型兜底：先等待暂停/授权状态；恢复后仍无模型再进入可恢复中断。
+                        await self._admit(verify=True)
+                        self.error = "goal_model_unavailable"
+                        self.finish("interrupted")
+                        return
+                    if self.artex_goals_ready is not None:
+                        self.artex_goals_ready.set()
                     goals_ready = True
+                    # GoalAgent 执行期间可能已收到暂停请求；进入 Planner 前必须重新等待准入，
+                    # 否则已确认 paused 的 Engine 仍会发起 Planner 模型调用并写入 Intent。
+                    await self._admit(verify=True)
                 # 从进度查询、事件聚合到 plan_round 都属于规划临界区。
                 self.planning = True
                 # 相同规划输入且处于 stalled：等待事件或 next_check_at，避免空转消耗模型预算。
@@ -443,6 +462,14 @@ class EngineRuntime:
             self.error = "authorization_revoked"
             self.finish("stopped")
             return
+        except Exception as exc:
+            from pentora.agent.artex.goals import GoalProviderUnavailable
+            if isinstance(exc, GoalProviderUnavailable):
+                # 无可用模型：保持任务可恢复，等待配置模型后 Resume，而不是 loop_failed。
+                self.error = "goal_model_unavailable"
+                self.finish("interrupted")
+                return
+            raise
 
     async def _artex_sweeper(self):
         """独立周期回收过期 claim，不依赖下一次 claim 才清理。"""
@@ -460,6 +487,12 @@ class EngineRuntime:
             except TimeoutError:
                 pass
 
+    def _sync_goal_constraints(self, repo):
+        """GoalAgent 写入约束后同步当前 RuntimeConfig，保持授权一致性检查成立。"""
+        target = getattr(self.agents, "runtime_config", None)
+        if target is not None:
+            target.constraints = repo.constraint_pairs()
+
     async def _artex_worker(self, index):
         if self.agents is None:
             await self.ending.wait()
@@ -467,6 +500,9 @@ class EngineRuntime:
         planner = self.agents.planner
         repo = planner.repository
         owner = f"artex-worker-{index}"
+        # 目标分解、约束写入与 RuntimeConfig 同步完成之前，Worker 不得领取工作。
+        if self.artex_goals_ready is not None:
+            await self.artex_goals_ready.wait()
         while not self.ending.is_set():
             # 先经过运行准入（暂停/授权/截止时间），再修改数据库 Intent 状态。
             await self._admit(verify=True)

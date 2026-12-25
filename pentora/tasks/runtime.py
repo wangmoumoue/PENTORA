@@ -10,7 +10,7 @@ from .lifecycle import now
 from .models import TaskStatus as S
 
 
-@dataclass(frozen=True)
+@dataclass
 class RuntimeConfig:
     budget: float | None
     llm_profile_id: int | None
